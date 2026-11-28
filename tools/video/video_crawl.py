@@ -100,12 +100,17 @@ def snap(x):
     x["h"] = out
 
 
+def _unq(v):
+    from urllib.parse import unquote
+    return unquote(v) if isinstance(v, str) and "%" in v else v
+
+
 def upsert(items, it, chan):
     uid = f"{it['src']}:{it['id']}"
     x = items.get(uid) or {"first": TODAY}
     for k in ("src", "id", "title", "cover", "duration", "date", "author", "maker"):
         if it.get(k):
-            x[k] = it[k]
+            x[k] = _unq(it[k])
     if it.get("code"):
         x["code"] = norm_code(it["code"]) or it["code"]
     if it.get("actresses") and not x.get("actresses"):
