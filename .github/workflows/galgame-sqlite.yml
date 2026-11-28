@@ -1,0 +1,44 @@
+name: Galgame prebuilt search SQLite
+on:
+  schedule:
+    - cron: '40 */3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: galgame-sqlite
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Build when the catalog changed
+        env:
+          T: ${{ secrets.NOVEL_DATA_TOKEN }}
+        run: |
+          set -e
+          API=https://api.github.com/repos/he5538847-star/mangaindex-data/contents
+          H="Authorization: Bearer $T"
+          curl -sfL -H "$H" "$API/handoff/galgame" -o list.json
+          SRC=$(python3 -c "import json;print(next(x['sha'] for x in json.load(open('list.json')) if x['name']=='vndb_index.json.gz'))")
+          OLD=$(python3 -c "import json;print(next((x['sha'] for x in json.load(open('list.json')) if x['name']=='galgame.sqlite.src'),''))")
+          if [ -n "$OLD" ]; then curl -sfL -H "$H" -H 'Accept: application/vnd.github.raw' "$API/handoff/galgame/galgame.sqlite.src" -o old.txt; if [ "$(cat old.txt)" = "$SRC" ]; then echo "unchanged $SRC"; exit 0; fi; fi
+          pip install -q httpx >/dev/null 2>&1
+          curl -sfL -H "$H" -H 'Accept: application/vnd.github.raw' "$API/handoff/galgame/builder/galgame_reader.py" -o galgame_reader.py
+          curl -sfL -H "$H" -H 'Accept: application/vnd.github.raw' "$API/handoff/galgame/vndb_index.json.gz" -o vndb_index.json.gz
+          python3 galgame_reader.py build vndb_index.json.gz galgame.sqlite "$SRC"
+          gzip -9 -c galgame.sqlite > galgame.sqlite.gz
+          echo -n "$SRC" > galgame.sqlite.src
+          for f in galgame.sqlite.gz galgame.sqlite.src; do
+            SHA=$(curl -sfL -H "$H" "$API/handoff/galgame/$f" | python3 -c "import json,sys;print(json.load(sys.stdin)['sha'])" || true)
+            python3 - "$f" "$SHA" <<'PY'
+          import base64,json,sys
+          f,sha=sys.argv[1],sys.argv[2]
+          body={"message":"galgame: prebuilt SQLite","content":base64.b64encode(open(f,'rb').read()).decode()}
+          if sha: body["sha"]=sha
+          json.dump(body,open('body.json','w'))
+          PY
+            curl -sf -X PUT -H "$H" "$API/handoff/galgame/$f" --data-binary @body.json >/dev/null
+          done
+          echo "built from $SRC"
