@@ -305,6 +305,8 @@ def decode_rows(snap):
     days = snap.get("days") or []
     rows = {}
     for pw, enc in (snap.get("rows") or {}).items():
+        if isinstance(enc, str):   # compact form: "v0,d1,,d3" (empty = no point that day)
+            enc = [int(v) if v else None for v in enc.split(",")]
         vals, last = [], None
         for v in enc:
             if v is None:
@@ -330,7 +332,7 @@ def encode_rows(days, rows):
         while enc and enc[-1] is None:
             enc.pop()
         if any(v is not None for v in enc):
-            out[pw] = enc
+            out[pw] = ",".join("" if v is None else str(v) for v in enc)
     return {"days": days, "rows": out}
 
 
