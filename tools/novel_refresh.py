@@ -47,25 +47,77 @@ def save(name, data, sha, msg):
     gh("PUT", name, body)
 
 
+MHOST = "https://www.bilinovel.com"
+MUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+METRICS = ("favs", "rec_total", "flowers", "rating_count", "eggs")
+WINDOWS = (1, 3, 7, 15, 30)
+
+
 def fetch(nid):
-    req = urllib.request.Request(f"{HOST}/novel/{nid}.html", headers={
-        "User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9", "Accept": "text/html", "Referer": HOST + "/"})
+    req = urllib.request.Request(f"{MHOST}/novel/{nid}.html", headers={
+        "User-Agent": MUA, "Accept-Language": "zh-CN,zh;q=0.9", "Accept": "text/html", "Referer": MHOST + "/"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return r.read().decode("utf8", "replace")
 
 
-def nums(page):
-    if "<title>出现错误" in page[:4000] or 'class="book-name"' not in page:
+def parse_mobile(page, nid):
+    """bilinovel.com mobile work page: metadata + every public counter (收藏/推荐/鲜花/臭鸡蛋/评分)."""
+    if "<title>出现错误" in page[:4000]:
         return None
-    i = page.find('class="nums"')
-    seg = page[i:i + 600]
-    def num(name):
-        m = re.search(name + r"：\s*([0-9.]+)\s*(万)?", seg)
-        return int(float(m.group(1)) * (10000 if m.group(2) else 1)) if m else None
-    upd = re.search(r"最后更新：\s*([0-9-]{10})", seg)
-    st = re.search(r'class="state">([^<]*)', page)
-    return {"rec_total": num("总推荐"), "rec_week": num("周推荐"), "words": num("字数"),
-            "updated": upd.group(1) if upd else None, "status": html.unescape(st.group(1)).strip() if st else None}
+    m = re.search(r'<h1 class="book-title">(.*?)</h1>', page, re.S)
+    if not m:
+        return None
+    def t(x):
+        return html.unescape(re.sub(r"<[^>]+>", "", x or "")).strip()
+    def num(pat):
+        x = re.search(pat, page)
+        if not x:
+            return None
+        v = float(x.group(1)) * (10000 if (x.lastindex or 0) > 1 and x.group(2) else 1)
+        return int(v) if v.is_integer() or v > 100 else v
+    author = re.search(r'class="authorname"><a[^>]*>([^<]*)', page)
+    ill = re.search(r'class="illname"><a[^>]*><ruby>([^<]*)', page)
+    meta2 = re.search(r'([0-9.]+)\s*万?字<span class="char-pipe">\|</span>([^<]*)(?:<span class="char-pipe">\|</span>([^<]*))?</p>', page)
+    words = re.search(r'([0-9.]+)\s*(万)?字<span class="char-pipe">', page)
+    tags = [t(x) for x in re.findall(r'<em class="tag-small red"><a[^>]*>(.*?)</a>', page)]
+    pub = [t(x) for x in re.findall(r'<em class="tag-small orange"><a[^>]*>(.*?)</a>', page)]
+    reg = [t(x) for x in re.findall(r'<em class="tag-small gray"><a[^>]*>(.*?)</a>', page)]
+    extra = t(meta2.group(3)) if meta2 and meta2.group(3) else ""
+    intro = re.search(r'<content>(.*?)</content>', page, re.S)
+    upd = re.search(r'最后更新</strong><span class="char-dot">·</span>([0-9-]{10})', page)
+    cover = re.search(r'<meta property="og:image" content="([^"]+)"', page)
+    rating = re.search(r'<div class="score-num">([0-9.]+)</div>', page)
+    return {
+        "id": str(nid), "title": t(m.group(1)), "author": t(author.group(1)) if author else "",
+        "illustrator": t(ill.group(1)) if ill else "",
+        "status": t(meta2.group(2)) if meta2 else "",
+        "labels": [x for x in pub + reg + ([extra] if extra else []) if x], "tags": tags,
+        "words": int(float(words.group(1)) * (10000 if words.group(2) else 1)) if words else None,
+        "favs": num(r'([0-9]+) 人收藏'), "rec_total": num(r'([0-9]+) 次推荐'),
+        "rec_week": num(r'本周<span class="recomm-ticket-cnt">([0-9]+)</span>'),
+        "flowers": num(r'<span class="month-ticket-cnt">([0-9]+)</span>'),
+        "eggs": num(r'<span class="reward-week-cnt">([0-9]+)</span>'),
+        "rating": float(rating.group(1)) if rating else None,
+        "rating_count": num(r'<em>([0-9]+) 人评分</em>'),
+        "updated": upd.group(1) if upd else None,
+        "intro": re.sub(r"\n\s*\n+", "\n", t(re.sub(r"<br\s*/?>", "\n", intro.group(1))))[:600] if intro else "",
+        "cover": (cover.group(1) if cover else "").replace("www.bilinovel.com", "www.linovelib.com"),
+        "category": " ".join(reg + pub),
+    }
+
+
+def windows(x, s, today):
+    """x["win"][metric][days] = counter gained since the newest snapshot at least `days` old."""
+    win = {}
+    for i, m in enumerate(METRICS):
+        if x.get(m) is None:
+            continue
+        for d in WINDOWS:
+            ref = (today - dt.timedelta(days=d)).isoformat()
+            old = [k for k in s if k <= ref and len(s[k]) > i and s[k][i] is not None]
+            if old:
+                win.setdefault(m, {})[str(d)] = x[m] - s[max(old)][i]
+    return win
 
 
 def main():
@@ -74,6 +126,8 @@ def main():
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--gap", type=float, default=2.5)
     ap.add_argument("--budget-min", type=float, default=330)
+    ap.add_argument("--discover", type=int, default=150)
+    ap.add_argument("--max-id", type=int, default=5800)
     a = ap.parse_args()
     index, isha = load("linovelib_index.json.gz")
     snaps, ssha = load("linovelib_snapshots.json.gz")
@@ -82,7 +136,7 @@ def main():
     if a.all:
         ids = sorted(items, key=int)
     else:
-        by_total = sorted(items.values(), key=lambda x: -(x.get("rec_total") or 0))
+        by_total = sorted(items.values(), key=lambda x: -((x.get("favs") or 0) + (x.get("rec_total") or 0)))
         by_week = sorted(items.values(), key=lambda x: -(x.get("rec_week") or 0))
         ids, seen = [], set()
         for x in [y for pair in zip(by_total, by_week) for y in pair]:
@@ -90,39 +144,40 @@ def main():
                 seen.add(x["id"]); ids.append(x["id"])
             if len(ids) >= a.top:
                 break
-    start, ok, fail = time.time(), 0, 0
+    if a.all:  # also discover new works past the highest known id
+        top = max(map(int, items)) if items else 0
+        ids = [str(i) for i in range(1, max(top + 1 + a.discover, a.max_id))]
+    start, ok, fail, miss = time.time(), 0, 0, 0
     for nid in ids:
         if time.time() - start > a.budget_min * 60:
             break
         try:
-            got = nums(fetch(nid))
+            got = parse_mobile(fetch(nid), nid)
         except Exception:
             got = None
-        if got and got["rec_total"] is not None:
-            items[nid].update({k: v for k, v in got.items() if v is not None}); ok += 1
-        else:
             fail += 1
             if fail > 50 and fail > ok:
                 print("too many failures, stopping early"); break
+        if got:
+            items[nid] = dict(items.get(nid, {}), **{k: v for k, v in got.items() if v not in (None, "")}); ok += 1
+        elif nid in items and a.all:
+            miss += 1
         time.sleep(a.gap)
     today = dt.date.today()
     cut = (today - dt.timedelta(days=120)).isoformat()
     for x in items.values():
-        if x.get("rec_total") is None:
-            continue
         s = snaps.setdefault(x["id"], {})
-        s[today.isoformat()] = [x["rec_total"], x.get("rec_week")]
+        if x.get("rec_total") is not None:
+            s[today.isoformat()] = [x.get(m) for m in METRICS]
         for d in [d for d in s if d < cut]:
             del s[d]
-        for key, days in (("d7", 7), ("d30", 30)):
-            ref = (today - dt.timedelta(days=days)).isoformat()
-            old = [d for d in s if d <= ref]
-            x[key] = x["rec_total"] - s[max(old)][0] if old else None
+        x["win"] = windows(x, s, today)
+        x.pop("d7", None); x.pop("d30", None)
     index["items"] = sorted(items.values(), key=lambda x: int(x["id"]))
     index["snapshot"] = today.isoformat()
     save("linovelib_snapshots.json.gz", snaps, ssha, "novel snapshot")
     save("linovelib_index.json.gz", index, isha, "novel index refresh")
-    print(f"refreshed {ok} ok, {fail} failed, {len(items)} works, {round((time.time()-start)/60)} min")
+    print(f"refreshed {ok} ok, {fail} failed, {miss} gone, {len(items)} works, {round((time.time()-start)/60)} min")
 
 
 if __name__ == "__main__":
