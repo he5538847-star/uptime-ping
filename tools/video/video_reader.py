@@ -34,6 +34,13 @@ KANAV_SECTIONS = {"1": "中文字幕", "2": "日韩有码", "3": "日韩无码",
 KANAV_OK_LABELS = {"中文字幕", "日韩有码", "日韩无码", "国产AV", "动漫番剧", "里番", "泡面番", "Motion Anime",
                    "3D动画", "同人作品", "自拍泄密", "流出自拍", "主播录制"}
 SELFSHOT_BANNED = re.compile(r"偷拍|偷录|监控|针孔|泄露|曝光|前男友|前女友|分手|报复|迷奸|下药|迷晕|醉酒|喝醉|睡着|真名|吃瓜|黑料|萝莉|蘿莉|AI|[\u4e00-\u9fff]{1,8}(大学|大學|中学|中學|学院|學院|高中|职高|技校)|探花|约炮|搭讪|搭訕|换脸|脱衣", re.I)
+PINSE_HOST = os.environ.get("PINSE_HOST", "https://91pinse.com").rstrip("/")
+PINSE_SORTS = {"": "score", "views": "view", "like": "like", "new": "last"}
+XSJ_HOST = os.environ.get("XSJ_HOST", "https://51xsj.cc").rstrip("/")
+# 51xsj (天美影院) studio sections; 萝莉社 (10) and 猛料原创 (15, 吃瓜/leak) are left out
+XSJ_SECTIONS = {"1": "麻豆", "2": "91制片厂", "3": "天美", "4": "蜜桃", "5": "皇家华人", "6": "星空", "7": "精东",
+                "8": "性视界", "9": "草莓", "11": "兔子先生", "12": "杏吧", "13": "HongKongDoll", "14": "糖心Vlog",
+                "16": "其它传媒", "17": "SA国际"}
 CG51_HOST = os.environ.get("CG51_HOST", "https://51cg1.com").rstrip("/")
 
 HANIME_GENRES = ["裏番", "泡麵番", "Motion Anime", "3DCG", "2.5D", "2D動畫", "MMD", "新番預告"]
@@ -77,6 +84,8 @@ CHANNELS = [
     {"id": "cg-whhj", "cat": "国产", "name": "网黄合集", "src": "cg51", "section": "whhj"},
     {"id": "cg-jpll", "cat": "国产", "name": "软萌甜妹", "src": "cg51", "section": "jpll"},
     {"id": "cg-51djc", "cat": "国产", "name": "原创短剧", "src": "cg51", "section": "51djc"},
+    {"id": "pinse", "cat": "国产", "name": "91拼色", "src": "pinse", "section": ""},
+    {"id": "xsj", "cat": "国产", "name": "国产传媒", "src": "xsj", "section": ""},
     {"id": "mrds-omjp", "cat": "欧美", "name": "欧美精品", "src": "mrds", "section": "omjp"},
     {"id": "mrds-dypd", "cat": "影视", "name": "影视国漫", "src": "mrds", "section": "dypd"},
     {"id": "mrds-hjds", "cat": "影视", "name": "混剪PMV", "src": "mrds", "section": "hjds"},
@@ -87,7 +96,7 @@ CHANNEL_BY_ID = {c["id"]: c for c in CHANNELS}
 _IMG_KEY = b"f5d965df75336270"
 _IMG_IV = b"97b60394abc2fbe1"
 
-IMG_PROXY_HOSTS = {"vdownload.hembed.com", "pic.mmgbaa.cn", "d.surrit.com", "fourhoi.com"}
+IMG_PROXY_HOSTS = {"cdn-image.fplayer.cc", "vdownload.hembed.com", "pic.mmgbaa.cn", "d.surrit.com", "fourhoi.com"}
 
 
 class SourceError(Exception):
@@ -514,6 +523,133 @@ def kanav_detail(pid):
     return cached("kd:" + pid, 600, lambda: kanav_detail_parse(kanav_fetch(url), pid))
 
 
+# ---------------------------------------------------------------- 91拼色 (amateur uploads: strict self-shot blocklist on every title)
+def pinse_list_parse(page):
+    items = []
+    for blk in page.split('<article class="video-card')[1:]:
+        m = re.search(r'href="/v/(\d+)"', blk)
+        t = re.search(r'class="video-card-title"[^>]*>(.*?)</a>', blk, re.S)
+        if not m or not t:
+            continue
+        title = text(t.group(1))
+        if not title or TITLE_BANNED.search(title) or SELFSHOT_BANNED.search(title):
+            continue
+        cover = re.search(r'<img src="([^"]+)"', blk)
+        dur = re.search(r'video-duration">([^<]+)<', blk)
+        author = re.search(r'href="/v/author/([^"]+)"', blk)
+        meta = re.search(r'</a>\s*<span>(\d+)</span>\s*<span>([^<]*)</span>', blk)
+        items.append({"src": "pinse", "id": m.group(1), "title": title, "cover": img(cover.group(1) if cover else ""),
+                      "duration": dur.group(1).strip() if dur else "", "author": text(author.group(1)) if author else "",
+                      "views": int(meta.group(1)) if meta else 0, "tags": []})
+    return items
+
+
+def pinse_search(q="", sort="", page=1):
+    params = {"sort": PINSE_SORTS.get(sort, "score")}
+    if q:
+        params["keyword"] = q
+    if page > 1:
+        params["page"] = page
+    url = f"{PINSE_HOST}/v/?" + urlencode(params)
+    items = cached("p:" + url, 600, lambda: pinse_list_parse(fetch(url)))
+    return {"items": items, "has_more": len(items) >= 12}
+
+
+def pinse_detail_parse(page, pid):
+    import json
+    ld = {}
+    for blob in re.findall(r'<script type="application/ld\+json">(.*?)</script>', page, re.S):
+        try:
+            j = json.loads(blob)
+        except ValueError:
+            continue
+        if j.get("@type") == "VideoObject":
+            ld = j
+    title = ld.get("name") or ""
+    stats = {s.get("interactionType", {}).get("@type"): s.get("userInteractionCount", 0)
+             for s in ld.get("interactionStatistic") or []}
+    banned = bool(TITLE_BANNED.search(title) or SELFSHOT_BANNED.search(title))
+    return {"src": "pinse", "id": pid, "title": title, "cover": img((ld.get("thumbnailUrl") or [""])[0]),
+            "views": stats.get("WatchAction", 0), "likes": stats.get("LikeAction", 0),
+            "date": (ld.get("uploadDate") or "")[:10], "author": (ld.get("author") or {}).get("name", ""),
+            "tags": [], "banned": banned, "origin": f"{PINSE_HOST}/v/{pid}"}
+
+
+def pinse_detail(pid):
+    if not re.fullmatch(r"\d{1,9}", pid or ""):
+        raise SourceError("bad id")
+    return cached("pd:" + pid, 900, lambda: pinse_detail_parse(fetch(f"{PINSE_HOST}/v/{pid}"), pid))
+
+
+def pinse_stream(pid):
+    """The m3u8 comes from a same-origin POST that needs the page's csrftoken cookie."""
+    with httpx.Client(timeout=20, follow_redirects=True, headers={"User-Agent": UA}) as c:
+        c.get(f"{PINSE_HOST}/v/{pid}")
+        tok = c.cookies.get("csrftoken") or ""
+        r = c.post(f"{PINSE_HOST}/api/videos/{pid}/playback", headers={
+            "X-Requested-With": "XMLHttpRequest", "X-CSRFToken": tok, "Referer": f"{PINSE_HOST}/v/{pid}", "Origin": PINSE_HOST})
+        if r.status_code != 200:
+            raise SourceError(f"pinse {r.status_code}")
+        u = (r.json() or {}).get("url") or ""
+        return u if u.startswith("https://") else ""
+
+
+# ---------------------------------------------------------------- 51xsj 国产传媒 (maccms, studio = section)
+def xsj_list_parse(page, section=""):
+    items, seen = [], set()
+    for blk in page.split('class="box-item"')[1:]:
+        m = re.search(r'/vod/play/id/(\d+)/', blk)
+        t = re.search(r'class="movie-name"[^>]*title="([^"]+)"', blk)
+        if not m or not t or m.group(1) in seen:
+            continue
+        title = html.unescape(t.group(1))
+        if TITLE_BANNED.search(title) or SELFSHOT_BANNED.search(title):
+            continue
+        seen.add(m.group(1))
+        cover = re.search(r'<img src="([^"]+)"', blk)
+        date = re.search(r'(\d{4}-\d{2}-\d{2})', blk)
+        parts = [p.strip() for p in re.split(r"[・·]", title) if p.strip()]
+        actress = parts[-1] if len(parts) >= 3 and len(parts[-1]) <= 6 else ""
+        code = next((p for p in parts if re.fullmatch(r"[A-Za-z]{2,6}-?\d{2,5}", p)), "")
+        items.append({"src": "xsj", "id": m.group(1), "title": title, "cover": cover.group(1) if cover else "",
+                      "date": date.group(1) if date else "", "maker": XSJ_SECTIONS.get(section, ""),
+                      "actresses": [actress] if actress else [], "code": code.upper(), "tags": []})
+    return items
+
+
+def xsj_search(section="", q="", page=1):
+    if q:
+        url = f"{XSJ_HOST}/index.php/vod/search.html?" + urlencode({"wd": q} | ({"page": page} if page > 1 else {}))
+    else:
+        if section not in XSJ_SECTIONS:
+            section = "3"
+        url = f"{XSJ_HOST}/index.php/vod/type/id/{section}" + (f"/page/{page}" if page > 1 else "") + ".html"
+    items = cached("x:" + url, 600, lambda: xsj_list_parse(fetch(url), section))
+    return {"items": items, "has_more": len(items) >= 20}
+
+
+def xsj_detail_parse(page, pid):
+    import json
+    m = re.search(r"player_aaaa=(\{.*?\})</script>", page, re.S)
+    if not m:
+        raise SourceError("no player")
+    j = json.loads(m.group(1))
+    vd = j.get("vod_data") or {}
+    title = vd.get("vod_name") or ""
+    url = j.get("url") or ""
+    return {"src": "xsj", "id": pid, "title": title, "tags": [], "maker": vd.get("vod_class") or "",
+            "banned": bool(TITLE_BANNED.search(title) or SELFSHOT_BANNED.search(title)) or "萝莉" in (vd.get("vod_class") or "")
+            or "猛料" in (vd.get("vod_class") or ""),
+            "_hls": url if url.startswith("https://") else "", "origin": f"{XSJ_HOST}/index.php/vod/play/id/{pid}/sid/1/nid/1.html"}
+
+
+def xsj_detail(pid):
+    if not re.fullmatch(r"\d{1,9}", pid or ""):
+        raise SourceError("bad id")
+    url = f"{XSJ_HOST}/index.php/vod/play/id/{pid}/sid/1/nid/1.html"
+    return cached("xd:" + pid, 600, lambda: xsj_detail_parse(fetch(url), pid))
+
+
 # ---------------------------------------------------------------- public API
 def list_channel(channel_id, q="", genre="", sort="", page=1):
     ch = CHANNEL_BY_ID.get(channel_id)
@@ -526,6 +662,10 @@ def list_channel(channel_id, q="", genre="", sort="", page=1):
         return missav_search(q, genre, sort, page)
     if ch["src"] == "kanav":
         return kanav_search(ch["section"], q, sort, page)
+    if ch["src"] == "pinse":
+        return pinse_search(q, sort, page)
+    if ch["src"] == "xsj":
+        return xsj_search(genre if genre in XSJ_SECTIONS else "", q, page)
     return typecho_search(ch["src"], ch["section"], q, page)
 
 
@@ -538,6 +678,10 @@ def detail(src, vid):
         d = kanav_detail(vid)
     elif src in ("mrds", "cg51"):
         d = typecho_detail(src, vid)
+    elif src == "pinse":
+        d = pinse_detail(vid)
+    elif src == "xsj":
+        d = xsj_detail(vid)
     else:
         raise SourceError("bad src")
     if d.get("banned"):
@@ -557,8 +701,14 @@ def play_info(src, vid):
         return {"type": "mp4", "qualities": qualities,
                 "url": f"/api/video/stream?id={vid}&q={qualities[0] if qualities else '720'}",
                 "origin": d["origin"]}
-    if src in ("missav", "kanav"):
+    if src in ("missav", "kanav", "xsj"):
         return {"type": "hls", "url": d.get("_hls", ""), "origin": d["origin"]}
+    if src == "pinse":
+        try:
+            u = pinse_stream(vid)
+        except (SourceError, httpx.HTTPError, ValueError):
+            u = ""
+        return {"type": "hls", "url": u, "origin": d["origin"]}
     return {"type": "hls", "urls": d.get("_hls_list", []), "url": (d.get("_hls_list") or [""])[0],
             "origin": d["origin"]}
 

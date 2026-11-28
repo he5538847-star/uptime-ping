@@ -38,6 +38,11 @@ def left():
     return BUDGET - (time.time() - T0)
 
 
+def over(frac):
+    """stage budget: True once `frac` of the run's time is used (lists .35, details .5, streams .6, javdb .85)."""
+    return time.time() - T0 > BUDGET * frac
+
+
 def bump(k, n=1):
     stats[k] = stats.get(k, 0) + n
 
@@ -89,9 +94,13 @@ def snap(x):
 def upsert(items, it, chan):
     uid = f"{it['src']}:{it['id']}"
     x = items.get(uid) or {"first": TODAY}
-    for k in ("src", "id", "title", "cover", "duration", "date", "code"):
+    for k in ("src", "id", "title", "cover", "duration", "date", "author", "maker"):
         if it.get(k):
             x[k] = it[k]
+    if it.get("code"):
+        x["code"] = norm_code(it["code"]) or it["code"]
+    if it.get("actresses") and not x.get("actresses"):
+        x["actresses"] = it["actresses"]
     if it.get("views"):
         x["views"] = max(it["views"], x.get("views") or 0)
     if it.get("like"):
@@ -130,7 +139,7 @@ def crawl_lists(items):
             for g in [g for g in vr.HANIME_GENRES if g != "新番預告"]:
                 for sort in ("views", "new", "week"):
                     for p in range(1, pages + 1):
-                        if left() < 600:
+                        if over(.35):
                             return
                         r = safe(vr.hanime_search, "", g, sort, p)
                         if not r:
@@ -144,7 +153,7 @@ def crawl_lists(items):
         elif src == "missav":
             for sort in ("new", "views", "month", "week", "day", "like"):
                 for p in range(1, pages + 3):
-                    if left() < 600:
+                    if over(.35):
                         return
                     r = safe(vr.missav_search, "", "", sort, p)
                     if not r:
@@ -155,9 +164,31 @@ def crawl_lists(items):
                             x.setdefault("rk", {})[sort] = (p - 1) * 12 + rank + 1
                             x.setdefault("rkd", {})[sort] = TODAY
                     bump("missav", len(r["items"]))
+        elif src == "pinse":
+            for sort in ("", "views", "like", "new"):
+                for p in range(1, pages + 1):
+                    if over(.35):
+                        return
+                    r = safe(vr.pinse_search, "", sort, p)
+                    if not r:
+                        break
+                    for it in r["items"]:
+                        upsert(items, it, ch)
+                    bump("pinse", len(r["items"]))
+        elif src == "xsj":
+            for sec in vr.XSJ_SECTIONS:
+                for p in range(1, max(2, pages // 2) + 1):
+                    if over(.35):
+                        return
+                    r = safe(vr.xsj_search, sec, "", p)
+                    if not r:
+                        break
+                    for it in r["items"]:
+                        upsert(items, it, ch)
+                    bump("xsj", len(r["items"]))
         elif src == "kanav":
             for p in range(1, pages * 2 + 1):
-                if left() < 600:
+                if over(.35):
                     return
                 r = safe(vr.kanav_search, ch["section"], "", "", p)
                 if not r:
@@ -167,7 +198,7 @@ def crawl_lists(items):
                 bump("kanav", len(r["items"]))
         else:
             for p in range(1, pages + 1):
-                if left() < 600:
+                if over(.35):
                     return
                 r = safe(vr.typecho_search, src, ch["section"], "", p)
                 if not r:
@@ -179,10 +210,10 @@ def crawl_lists(items):
 
 def details(items, streams):
     cap = int(os.environ.get("DETAIL_CAP", "250"))
-    todo = [x for x in items.values() if not x.get("dt") and x["src"] in ("missav", "hanime", "kanav", "mrds", "cg51")]
+    todo = [x for x in items.values() if not x.get("dt") and x["src"] in ("missav", "hanime", "kanav", "mrds", "cg51", "pinse")]
     todo.sort(key=lambda x: -(x.get("views") or 0) - (1e9 if x.get("first") == TODAY else 0))
     for x in todo[:cap]:
-        if left() < 420:
+        if over(.5):
             break
         d = safe(_raw_detail, x["src"], x["id"])
         if d is None:
@@ -198,13 +229,16 @@ def details(items, streams):
             x["code"] = norm_code(d["code"]) or x.get("code", "")
         if d.get("views"):
             x["views"] = max(d["views"], x.get("views") or 0)
+        if d.get("likes"):
+            x["likes"] = max(d["likes"], x.get("likes") or 0)
         if x["src"] == "hanime" and d.get("_sources"):
             streams[x["id"]] = {"exp": _exp(d["_sources"]), **d["_sources"]}
         bump("detail")
 
 
 def _raw_detail(src, vid):
-    return {"hanime": vr.hanime_detail, "missav": vr.missav_detail, "kanav": vr.kanav_detail}.get(
+    return {"hanime": vr.hanime_detail, "missav": vr.missav_detail, "kanav": vr.kanav_detail,
+            "pinse": vr.pinse_detail, "xsj": vr.xsj_detail}.get(
         src, lambda v: vr.typecho_detail(src, v))(vid)
 
 
@@ -225,7 +259,7 @@ def hanime_streams(items, streams):
     new = sorted(hs, key=lambda x: -int(x["id"]))[:80]
     want = list({x["id"]: x for x in hs[:cap] + new}.values())
     for x in want:
-        if left() < 240:
+        if over(.6):
             break
         s = streams.get(x["id"])
         if s and s.get("exp", 0) - now > 5 * 3600:
@@ -243,7 +277,7 @@ JAVDB = os.environ.get("JAVDB_HOST", "https://javdb.com")
 
 
 def javdb(items):
-    cap = int(os.environ.get("JAVDB_CAP", "250"))
+    cap = int(os.environ.get("JAVDB_CAP", "600"))
     codes = {}
     for x in items.values():
         if x.get("code") and not x.get("banned"):
@@ -252,16 +286,22 @@ def javdb(items):
         j = xs[0].get("js") or {}
         return TODAY - (j.get("d") or 0)
     order = sorted(codes, key=lambda c: (-min(stale(codes[c]), 30), -max(x.get("views") or 0 for x in codes[c])))
-    done = 0
+    done, fails = 0, 0
     for c in order:
-        if done >= cap or left() < 120:
+        if fails >= 6:  # blocked (403/Cloudflare) this run: stop, FANZA still runs
+            bump("javdb_blocked")
+            break
+        if done >= cap or over(.85):
             break
         if stale(codes[c]) < 3:
             break
         done += 1
+        time.sleep(float(os.environ.get("JAVDB_GAP", "1.5")))
         page = safe(vr.fetch, f"{JAVDB}/search?" + urlencode({"q": c, "f": "all"}))
         if page is None:
+            fails += 1
             continue
+        fails = 0
         hit = None
         for blk in page.split('class="item"')[1:]:
             t = re.search(r'video-title">\s*<strong>([^<]+)</strong>', blk)
@@ -282,6 +322,57 @@ def javdb(items):
         bump("javdb_hit" if hit else "javdb_miss")
 
 
+FANZA_GQL = os.environ.get("FANZA_GQL", "https://api.video.dmm.co.jp/graphql")
+
+
+def fanza_ids(code):
+    p, n = code.lower().split("-")
+    n = int(n)
+    return [f"{p}{n:05d}", f"1{p}{n:05d}", f"{p}{n:03d}", f"118{p}{n:05d}", f"h_1472{p}{n:05d}"]
+
+
+def fanza(items):
+    """FANZA user reviews (average ★ of 5, total) by 番号, via the public GraphQL used by video.dmm.co.jp.
+    A cid only counts when FANZA has a content for it (high-confidence match)."""
+    cap = int(os.environ.get("FANZA_CAP", "300"))
+    codes = {}
+    for x in items.values():
+        if x.get("code") and not x.get("banned") and x["src"] in ("missav", "kanav"):
+            codes.setdefault(x["code"], []).append(x)
+    order = sorted(codes, key=lambda c: (TODAY - ((codes[c][0].get("fz") or {}).get("d") or 0) < 7,
+                                         -max(x.get("views") or 0 for x in codes[c]) - ((codes[c][0].get("js") or {}).get("n") or 0)))
+    done = 0
+    for c in order:
+        if done >= cap or left() < 60:
+            break
+        if TODAY - ((codes[c][0].get("fz") or {}).get("d") or 0) < 7:
+            break
+        done += 1
+        known = (codes[c][0].get("fz") or {}).get("cid")
+        rec = {"d": TODAY, "m": False}
+        for cid in ([known] if known else fanza_ids(c)):
+            time.sleep(float(os.environ.get("VIDEO_MIN_GAP", "2")) / 2)
+            try:
+                r = httpx.post(FANZA_GQL, timeout=20, headers={"User-Agent": vr.UA, "Origin": "https://video.dmm.co.jp"},
+                               json={"query": "query($id:ID!){ppvContent(id:$id){id} reviewSummary(contentId:$id){average total}}",
+                                     "variables": {"id": cid}})
+                d = (r.json() or {}).get("data") or {}
+            except Exception:  # noqa: BLE001
+                bump("fanza_err")
+                break
+            if d.get("ppvContent"):
+                rs = d.get("reviewSummary") or {}
+                rec = {"d": TODAY, "m": True, "cid": cid, "score": rs.get("average"), "n": rs.get("total") or 0}
+                break
+        for x in codes[c]:
+            x["fz"] = rec
+            if rec.get("n"):
+                fh = [p for p in x.get("fh") or [] if p[0] >= TODAY - 400 and p[0] != TODAY]
+                fh.append([TODAY, rec["n"]])
+                x["fh"] = fh
+        bump("fanza_hit" if rec["m"] else "fanza_miss")
+
+
 def main():
     data, sha = load()
     items, streams = data.get("items", {}), data.get("streams", {})
@@ -289,6 +380,7 @@ def main():
     details(items, streams)
     hanime_streams(items, streams)
     javdb(items)
+    fanza(items)
     for x in items.values():
         snap(x)
     # forget items unseen for 400 days
