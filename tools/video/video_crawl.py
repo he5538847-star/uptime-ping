@@ -69,9 +69,17 @@ def load():
     return {"items": {}, "streams": {}}, sha
 
 
+CODE2 = re.compile(r"(?<![A-Za-z0-9])(FC2[-_ ]?PPV|[A-Za-z]{2,6})[-_ ]?0*(\d{2,7})(?![0-9])", re.I)
+NOT_CODE = {"HD", "FHD", "MP", "H", "X", "AV", "VR", "TOP", "NO", "PART", "EP", "VOL", "CH", "S", "PT", "THE", "CD", "BD", "DVD"}
+
+
 def norm_code(s):
-    m = CODE.search((s or "").upper())
-    return f"{m.group(1)}-{m.group(2)}" if m else ""
+    for m in CODE2.finditer(s or ""):
+        p = re.sub(r"[-_ ]", "-", m.group(1).upper())
+        if p in NOT_CODE or (p.isalpha() and len(m.group(2)) > 5 and not p.startswith("FC2")):
+            continue
+        return f"{p}-{int(m.group(2)):03d}"
+    return ""
 
 
 def snap(x):
@@ -305,7 +313,8 @@ def javdb(items):
         hit = None
         for blk in page.split('class="item"')[1:]:
             t = re.search(r'video-title">\s*<strong>([^<]+)</strong>', blk)
-            if t and t.group(1).strip().upper() == c:
+            ck = lambda v: norm_code(v).replace("FC2-PPV", "FC2")
+            if t and ck(t.group(1).strip()) == ck(c):
                 s = re.search(r"([\d.]+)分,\s*由(\d+)人", blk)
                 hit = {"score": float(s.group(1)), "n": int(s.group(2))} if s else {"score": None, "n": 0}
                 v = re.search(r'href="(/v/[A-Za-z0-9]+)"', blk)
@@ -325,10 +334,22 @@ def javdb(items):
 FANZA_GQL = os.environ.get("FANZA_GQL", "https://api.video.dmm.co.jp/graphql")
 
 
+FANZA_PAT = {}  # prefix -> cid template learned from confirmed hits, persisted in the index
+
+
 def fanza_ids(code):
-    p, n = code.lower().split("-")
+    p, n = code.lower().rsplit("-", 1)
+    p = p.replace("-", "")
     n = int(n)
-    return [f"{p}{n:05d}", f"1{p}{n:05d}", f"{p}{n:03d}", f"118{p}{n:05d}", f"h_1472{p}{n:05d}"]
+    tpl = ["{p}{n5}", "1{p}{n5}", "{p}{n3}", "118{p}{n5}", "118{p}{n3}", "h_1472{p}{n5}", "h_086{p}{n5}", "13{p}{n5}", "84{p}{n5}"]
+    known = FANZA_PAT.get(p)
+    order = ([known] if known else []) + [t for t in tpl if t != known]
+    return [(t, t.format(p=p, n5=f"{n:05d}", n3=f"{n:03d}")) for t in order]
+
+
+def _overlap(a, b):
+    a, b = set(re.sub(r"\W", "", a or "")), set(re.sub(r"\W", "", b or ""))
+    return len(a & b) / max(1, min(len(a), len(b)))
 
 
 def fanza(items):
@@ -337,7 +358,7 @@ def fanza(items):
     cap = int(os.environ.get("FANZA_CAP", "300"))
     codes = {}
     for x in items.values():
-        if x.get("code") and not x.get("banned") and x["src"] in ("missav", "kanav"):
+        if x.get("code") and not x.get("banned") and x["src"] in ("missav", "kanav") and not x["code"].startswith("FC2"):
             codes.setdefault(x["code"], []).append(x)
     order = sorted(codes, key=lambda c: (TODAY - ((codes[c][0].get("fz") or {}).get("d") or 0) < 7,
                                          -max(x.get("views") or 0 for x in codes[c]) - ((codes[c][0].get("js") or {}).get("n") or 0)))
@@ -350,17 +371,26 @@ def fanza(items):
         done += 1
         known = (codes[c][0].get("fz") or {}).get("cid")
         rec = {"d": TODAY, "m": False}
-        for cid in ([known] if known else fanza_ids(c)):
+        jp = next((x.get("jp_title") for x in codes[c] if x.get("jp_title")), "")
+        acts = {a for x in codes[c] for a in x.get("actresses") or []}
+        for tpl, cid in ([(None, known)] if known else fanza_ids(c)):
             time.sleep(float(os.environ.get("VIDEO_MIN_GAP", "2")) / 2)
             try:
                 r = httpx.post(FANZA_GQL, timeout=20, headers={"User-Agent": vr.UA, "Origin": "https://video.dmm.co.jp"},
-                               json={"query": "query($id:ID!){ppvContent(id:$id){id} reviewSummary(contentId:$id){average total}}",
+                               json={"query": "query($id:ID!){ppvContent(id:$id){id title} reviewSummary(contentId:$id){average total}}",
                                      "variables": {"id": cid}})
                 d = (r.json() or {}).get("data") or {}
             except Exception:  # noqa: BLE001
                 bump("fanza_err")
                 break
             if d.get("ppvContent"):
+                ft = d["ppvContent"].get("title") or ""
+                # confirm the cid is the same film: Japanese title overlap, or an actress name in the title
+                if jp and _overlap(jp, ft) < 0.4 and not any(a in ft for a in acts):
+                    bump("fanza_reject")
+                    continue
+                if tpl:
+                    FANZA_PAT[c.lower().rsplit("-", 1)[0].replace("-", "")] = tpl
                 rs = d.get("reviewSummary") or {}
                 rec = {"d": TODAY, "m": True, "cid": cid, "score": rs.get("average"), "n": rs.get("total") or 0}
                 break
@@ -376,6 +406,7 @@ def fanza(items):
 def main():
     data, sha = load()
     items, streams = data.get("items", {}), data.get("streams", {})
+    FANZA_PAT.update(data.get("fanza_pat") or {})
     crawl_lists(items)
     details(items, streams)
     hanime_streams(items, streams)
@@ -386,7 +417,7 @@ def main():
     # forget items unseen for 400 days
     for k in [k for k, x in items.items() if x.get("seen", TODAY) < TODAY - 400]:
         items.pop(k)
-    out = gzip.compress(json.dumps({"items": items, "streams": streams, "built": int(time.time())},
+    out = gzip.compress(json.dumps({"items": items, "streams": streams, "fanza_pat": FANZA_PAT, "built": int(time.time())},
                                    ensure_ascii=False, separators=(",", ":")).encode())
     print("items", len(items), "streams", len(streams), json.dumps(stats, sort_keys=True))
     if os.environ.get("DATA_TOKEN"):
