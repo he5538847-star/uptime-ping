@@ -1,0 +1,23 @@
+name: video-index
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      pages:
+        description: "list pages per channel"
+        default: "6"
+concurrency: video-index
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q httpx cryptography
+      - name: crawl
+        env:
+          DATA_TOKEN: ${{ secrets.NOVEL_DATA_TOKEN }}
+          LIST_PAGES: ${{ inputs.pages || '6' }}
+          BUDGET_MIN: "60"
+        run: python3 tools/video/video_crawl.py
