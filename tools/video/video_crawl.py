@@ -1,14 +1,19 @@
 """Crawl the 视频 index (runs on GitHub Actions, never on Render).
 
-Builds handoff/video/video_index.json.gz in the private data repo:
+Keeps its state in handoff/video/video_state.json.gz in the private data repo:
   items: {uid: {src,id,title,code,cover,duration,date,tags,actresses,maker,director,label,cat,chan,
                 views,likes,like_pct,h:[[day,views,likes]],js:{score,n},jh:[[day,n]],seen,first}}
   streams: {hanime_id: {q: url}} short-lived hanime MP4 urls (token ~11h, refreshed every run)
 Re-uses video_reader's parsers and content filters (same rules as the live tab).
 Logs stay quiet: counts only, no titles or URLs.
 
+Full catalogs: list heads every run, then each site's back catalog continues from saved cursors (per-site caps,
+SRC_CAP).  After the crawl the web app's SQLite (video_db.build) is written to handoff/video/video.sqlite.gz.
+In-site playback is off: no hanime token refresh unless VIDEO_STREAMS=1.
+
 env: DATA_TOKEN (contents:write on the data repo), DATA_REPO, VIDEO_MIN_GAP (default 2),
-     BUDGET_MIN (default 55), JAVDB_CAP (default 250), DETAIL_CAP (default 250)
+     BUDGET_MIN (default 55), JAVDB_CAP (default 250), DETAIL_CAP (default 250), BACKFILL_PAGES, VIDEO_MAX_ITEMS,
+     VIDEO_SRC_CAP (json per-site caps)
 """
 import base64
 import gzip
@@ -16,6 +21,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from urllib.parse import quote, urlencode
 
@@ -26,9 +32,11 @@ import httpx  # noqa: E402
 import video_reader as vr  # noqa: E402
 
 REPO = os.environ.get("DATA_REPO", "he5538847-star/mangaindex-data")
-PATH = "handoff/video/video_index.json.gz"
+PATH = "handoff/video/video_state.json.gz"         # crawler state (full catalog, cursors); the app never reads it
+LEGACY = "handoff/video/video_index.json.gz"        # old app-read index: frozen, only used to seed the first run
 T0 = time.time()
-BUDGET = float(os.environ.get("BUDGET_MIN", "55")) * 60
+# minus a reserve for building + uploading the SQLite after the crawl (the job has a hard 75 min timeout)
+BUDGET = float(os.environ.get("BUDGET_MIN", "55")) * 60 - float(os.environ.get("DB_RESERVE_MIN", "9")) * 60
 TODAY = int(time.time() // 86400)
 CODE = re.compile(r"\b([A-Z]{2,6})-?(\d{2,5})\b")
 stats = {}
@@ -47,10 +55,13 @@ def bump(k, n=1):
     stats[k] = stats.get(k, 0) + n
 
 
-def gh(method, body=None):
+def gh(method, body=None, path=None, raw_path=None):
     tok = os.environ["DATA_TOKEN"]
     h = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"}
-    url = f"https://api.github.com/repos/{REPO}/contents/{PATH}"
+    url = f"https://api.github.com/repos/{REPO}/contents/{raw_path or path or PATH}"
+    if method == "GET" and path:
+        meta = httpx.get(url, headers=h, timeout=60)
+        return None, (meta.json().get("sha") if meta.status_code == 200 else None)
     if method == "GET":
         r = httpx.get(url, headers=h | {"Accept": "application/vnd.github.raw"}, timeout=120, follow_redirects=True)
         meta = httpx.get(url, headers=h, timeout=60)
@@ -65,6 +76,9 @@ def load():
         seed = os.environ.get("SEED")  # local testing
         return (json.loads(gzip.decompress(open(seed, "rb").read())) if seed else {"items": {}, "streams": {}}), None
     raw, sha = gh("GET")
+    if raw and raw[:2] == b"\x1f\x8b":
+        return json.loads(gzip.decompress(raw)), sha
+    raw, _ = gh("GET", raw_path=LEGACY)
     if raw and raw[:2] == b"\x1f\x8b":
         return json.loads(gzip.decompress(raw)), sha
     return {"items": {}, "streams": {}}, sha
@@ -85,6 +99,8 @@ def norm_code(s):
 
 def snap(x):
     """daily snapshot for 120 days, weekly after, 400 days kept."""
+    if not (x.get("views") or x.get("likes") or x.get("h")):
+        return  # no counters on this source: nothing to chart
     h = [p for p in x.get("h") or [] if p[0] >= TODAY - 400]
     row = [TODAY, x.get("views") or 0, x.get("likes") or 0]
     if h and h[-1][0] == TODAY:
@@ -146,81 +162,134 @@ def safe(fn, *a):
         return None
 
 
-def crawl_lists(items):
-    pages = int(os.environ.get("LIST_PAGES", "6"))
+def _pagers():
+    """(key, host, fetch(page) -> list of items, channel, extra(x, page, rank)) for every list we walk.
+    The first pager of each source walks its full catalog (newest first); the others only refresh rankings."""
+    out = []
     for ch in vr.CHANNELS:
         src = ch["src"]
         if src == "hanime":
             for g in [g for g in vr.HANIME_GENRES if g != "新番預告"]:
-                for sort in ("views", "new", "week"):
-                    for p in range(1, pages + 1):
-                        if over(.45):
-                            return
-                        r = safe(vr.hanime_search, "", g, sort, p)
-                        if not r:
-                            break
-                        for it in r["items"]:
-                            x = upsert(items, it, ch)
-                            x.setdefault("genre", g)
-                        bump("hanime", len(r["items"]))
-                        if not r["has_more"]:
-                            break
+                for sort in ("new", "views", "week"):
+                    out.append((f"hanime:{g}:{sort}", "hanime", sort == "new",
+                                lambda p, g=g, sort=sort: (vr.hanime_search("", g, sort, p) or {}).get("items") or [],
+                                ch, lambda x, p, r, g=g: x.setdefault("genre", g)))
         elif src == "missav":
             for sort in ("new", "views", "month", "week", "day", "like"):
-                for p in range(1, pages + 3):
-                    if over(.45):
-                        return
-                    r = safe(vr.missav_search, "", "", sort, p)
-                    if not r:
-                        break
-                    for rank, it in enumerate(r["items"]):
-                        x = upsert(items, it, ch)
-                        if sort in ("day", "week", "month", "views", "like"):
-                            x.setdefault("rk", {})[sort] = (p - 1) * 12 + rank + 1
-                            x.setdefault("rkd", {})[sort] = TODAY
-                    bump("missav", len(r["items"]))
+                def ext(x, p, r, sort=sort):
+                    if sort != "new":
+                        x.setdefault("rk", {})[sort] = (p - 1) * 12 + r + 1
+                        x.setdefault("rkd", {})[sort] = TODAY
+                out.append((f"missav:{sort}", "missav", sort == "new",
+                            lambda p, sort=sort: (vr.missav_search("", "", sort, p) or {}).get("items") or [], ch, ext))
         elif src == "pinse":
-            for sort in ("", "views", "like", "new"):
-                for p in range(1, pages + 1):
-                    if over(.45):
-                        return
-                    r = safe(vr.pinse_search, "", sort, p)
-                    if not r:
-                        break
-                    for it in r["items"]:
-                        upsert(items, it, ch)
-                    bump("pinse", len(r["items"]))
+            for sort in ("new", "views", "like", ""):
+                out.append((f"pinse:{sort}", "pinse", sort == "new",
+                            lambda p, sort=sort: (vr.pinse_search("", sort, p) or {}).get("items") or [], ch, None))
         elif src == "xsj":
             for sec in vr.XSJ_SECTIONS:
-                for p in range(1, max(2, pages // 2) + 1):
-                    if over(.45):
-                        return
-                    r = safe(vr.xsj_search, sec, "", p)
-                    if not r:
-                        break
-                    for it in r["items"]:
-                        upsert(items, it, ch)
-                    bump("xsj", len(r["items"]))
+                out.append((f"xsj:{sec}", "xsj", True,
+                            lambda p, sec=sec: (vr.xsj_search(sec, "", p) or {}).get("items") or [], ch, None))
         elif src == "kanav":
-            for p in range(1, pages * 2 + 1):
-                if over(.45):
-                    return
-                r = safe(vr.kanav_search, ch["section"], "", "", p)
-                if not r:
-                    break
-                for it in r["items"]:
-                    upsert(items, it, ch)
-                bump("kanav", len(r["items"]))
+            out.append((f"kanav:{ch['section']}", "kanav", True,
+                        lambda p, s=ch["section"]: (vr.kanav_search(s, "", "", p) or {}).get("items") or [], ch, None))
         else:
-            for p in range(1, pages + 1):
-                if over(.45):
+            out.append((f"{src}:{ch['section']}", src, True,
+                        lambda p, src=src, s=ch["section"]: (vr.typecho_search(src, s, "", p) or {}).get("items") or [],
+                        ch, None))
+    return out
+
+
+MAX_ITEMS = int(os.environ.get("VIDEO_MAX_ITEMS", "120000"))
+# per-site catalog caps (the full catalogs are 300k+; this keeps the prebuilt db ~100k titles / <50 MB gz)
+SRC_CAP = {"hanime": 20000, "missav": 25000, "kanav": 30000, "mrds": 15000, "cg51": 10000, "pinse": 15000, "xsj": 10000}
+SRC_CAP.update(json.loads(os.environ.get("VIDEO_SRC_CAP", "{}")))
+SRC_CAP_DEFAULT = 10000
+
+
+def crawl_lists(items, cursors):
+    """Full catalog, incrementally.  Per list: head pages until two pages bring nothing new (new uploads, fresh
+    counters), then the catalog walkers continue from their saved cursor into the back catalog until the list ends
+    (empty or repeated page) or the item cap is hit.  One thread per site; the per-host throttle keeps ~1 req/s."""
+    import concurrent.futures as cf
+    head = int(os.environ.get("LIST_PAGES", "6"))
+    deep = int(os.environ.get("BACKFILL_PAGES", "4000"))
+    lock = threading.Lock()
+    per_src = {}
+    for k in items:
+        per_src[k.split(":", 1)[0]] = per_src.get(k.split(":", 1)[0], 0) + 1
+    by_host = {}
+    for pg in _pagers():
+        by_host.setdefault(pg[1], []).append(pg)
+
+    def page(fetch, p):
+        r = safe(fetch, p)
+        return r if r is not None else None
+
+    def take(key, fetch, ch, ext, p):
+        got = page(fetch, p)
+        if got is None:
+            return None, 0
+        new = 0
+        with lock:
+            for rank, it in enumerate(got):
+                if not it.get("id"):
+                    continue
+                if f"{it['src']}:{it['id']}" not in items:
+                    if len(items) >= MAX_ITEMS:
+                        continue
+                    new += 1
+                    per_src[it["src"]] = per_src.get(it["src"], 0) + 1
+                x = upsert(items, it, ch)
+                if ext:
+                    ext(x, p, rank)
+            bump(key.split(":")[0], len(got))
+        return got, new
+
+    def run(host, pgs):
+        for key, _h, walker, fetch, ch, ext in pgs:          # 1) heads
+            quiet = 0
+            for p in range(1, head + 1):
+                if over(.3):
                     return
-                r = safe(vr.typecho_search, src, ch["section"], "", p)
-                if not r:
+                got, new = take(key, fetch, ch, ext, p)
+                if not got:
                     break
-                for it in r["items"]:
-                    upsert(items, it, ch)
-                bump(src, len(r["items"]))
+                quiet = quiet + 1 if not new else 0
+                if quiet >= 2 and walker:
+                    break
+        # 2) back catalog: the site's sections take turns page by page, up to the per-site cap
+        walk = [pg for pg in pgs if pg[2] and not cursors.setdefault(pg[0], {"p": head + 1, "done": False}).get("done")]
+        state = {pg[0]: {"prev": None, "fails": 0} for pg in walk}
+        cap = SRC_CAP.get(host, SRC_CAP_DEFAULT)
+        for _ in range(deep):
+            if not walk:
+                return
+            for pg in list(walk):
+                key, fetch, ch, ext = pg[0], pg[3], pg[4], pg[5]
+                if over(.55):
+                    return
+                if per_src.get(host, 0) >= cap or len(items) >= MAX_ITEMS:
+                    return
+                c, s_ = cursors[key], state[key]
+                got, _new = take(key, fetch, ch, ext, c["p"])
+                if got is None:
+                    s_["fails"] += 1
+                    if s_["fails"] >= 5:
+                        walk.remove(pg)
+                    continue
+                s_["fails"] = 0
+                ids = [g.get("id") for g in got]
+                if not got or ids == s_["prev"]:
+                    c["done"], c["end"] = True, c["p"]
+                    bump(f"catalog_done:{key}")
+                    walk.remove(pg)
+                    continue
+                s_["prev"] = ids
+                c["p"] += 1
+
+    with cf.ThreadPoolExecutor(max_workers=len(by_host)) as ex:
+        list(ex.map(lambda kv: run(*kv), by_host.items()))
 
 
 def _apply_detail(x, d, streams):
@@ -446,24 +515,48 @@ def fanza(items):
         bump("fanza_hit" if rec["m"] else "fanza_miss")
 
 
+DB_PATH = "handoff/video/video.sqlite.gz"
+
+
+def build_db(items):
+    """prebuilt SQLite for the web app (video_db): the app never loads the crawler JSON."""
+    import tempfile
+    import video_db
+    d = tempfile.mkdtemp()
+    db = os.path.join(d, "video.sqlite")
+    st = video_db.build(items, db)
+    with open(db, "rb") as f:
+        gz = gzip.compress(f.read(), 6)
+    os.unlink(db)
+    return gz, st
+
+
 def main():
     data, sha = load()
     items, streams = data.get("items", {}), data.get("streams", {})
     FANZA_PAT.update(data.get("fanza_pat") or {})
-    hanime_streams(items, streams, .25)  # playback first: tokens expiring within 6h
-    crawl_lists(items)
+    cursors = data.get("cursors") or {}
+    play = os.environ.get("VIDEO_STREAMS") == "1"   # in-site playback is off: no token refresh
+    if play:
+        hanime_streams(items, streams, .25)
+    else:
+        streams = {}
+    crawl_lists(items, cursors)
     details(items, streams)
-    hanime_streams(items, streams, .8)
+    if play:
+        hanime_streams(items, streams, .8)
+    else:
+        streams = {}
     javdb(items)
     fanza(items)
     for x in items.values():
         snap(x)
-    # forget items unseen for 400 days
-    for k in [k for k, x in items.items() if x.get("seen", TODAY) < TODAY - 400]:
+    # catalog items are walked once, so "unseen" no longer means gone; banned ones are dropped
+    for k in [k for k, x in items.items() if x.get("banned")]:
         items.pop(k)
-    out = gzip.compress(json.dumps({"items": items, "streams": streams, "fanza_pat": FANZA_PAT, "built": int(time.time())},
+    out = gzip.compress(json.dumps({"items": items, "streams": streams, "fanza_pat": FANZA_PAT, "cursors": cursors, "built": int(time.time())},
                                    ensure_ascii=False, separators=(",", ":")).encode())
-    print("items", len(items), "streams", len(streams), json.dumps(stats, sort_keys=True))
+    print("items", len(items), "streams", len(streams), json.dumps(stats, sort_keys=True), flush=True)
     if os.environ.get("DATA_TOKEN"):
         body = {"message": "video index", "content": base64.b64encode(out).decode()}
         if sha:
@@ -471,6 +564,17 @@ def main():
         gh("PUT", body)
     else:
         open(os.environ.get("OUT", "/tmp/video_index.json.gz"), "wb").write(out)
+    del out
+    gz, st = build_db(items)
+    print("db", json.dumps(st), "gz_bytes", len(gz), flush=True)
+    if os.environ.get("DATA_TOKEN"):
+        _, dsha = gh("GET", path=DB_PATH)
+        body = {"message": f"video db {st['items']}", "content": base64.b64encode(gz).decode()}
+        if dsha:
+            body["sha"] = dsha
+        gh("PUT", body, path=DB_PATH)
+    else:
+        open(os.environ.get("DB_OUT", "/tmp/video.sqlite.gz"), "wb").write(gz)
 
 
 if __name__ == "__main__":
