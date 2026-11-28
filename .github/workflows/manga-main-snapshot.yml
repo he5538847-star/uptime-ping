@@ -1,0 +1,20 @@
+name: manga-main-snapshot
+on:
+  schedule:
+    - cron: "30 17 * * *"
+  workflow_dispatch:
+    inputs:
+      ratings:
+        description: "minutes for ratings matching"
+        default: "120"
+concurrency: manga-main-snapshot
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: refresh
+        env:
+          DATA_TOKEN: ${{ secrets.NOVEL_DATA_TOKEN }}
+        run: python3 tools/manga_main_refresh.py --rating-min "${{ inputs.ratings || '120' }}" 2> err.txt || { tail -c 300 err.txt | sed -E 's#https?://[^ ]+#<url>#g'; exit 1; }
