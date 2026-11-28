@@ -1,0 +1,26 @@
+name: novel-snapshot
+on:
+  schedule:
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+    inputs:
+      all:
+        description: "refresh every work"
+        type: boolean
+        default: false
+concurrency: novel-snapshot
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: refresh
+        env:
+          DATA_TOKEN: ${{ secrets.NOVEL_DATA_TOKEN }}
+        run: |
+          if [ "${{ inputs.all }}" = "true" ] || { [ "${{ github.event_name }}" = "schedule" ] && [ "$(date -u +%d)" = "01" ]; }; then
+            python3 tools/novel_refresh.py --all --gap 2.2
+          else
+            python3 tools/novel_refresh.py --top 800
+          fi
