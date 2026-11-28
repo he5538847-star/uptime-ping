@@ -526,9 +526,46 @@ def main():
     n1 = save("index.json.gz", idx, idx_sha, f"manga_main index {now_d}")
     n2 = save("snapshots.json.gz", encode_rows(days, rows), snap_sha, f"manga_main snapshots {now_d}")
     n3 = save("state.json.gz", state, state_sha, f"manga_main state {now_d}")
+    build_app_db(idx, encode_rows(days, rows))
     rated = sum(1 for x in items if x.get("xs"))
     print(f"saved: {len(items)} works, {rated} with 全网评分, {len(days)} snapshot days, "
           f"{(n1 + n2 + n3) // 1024} KB, {int(time.time() - started)} s")
+
+
+# ---------------------------------------------------------------- app SQLite
+BUILDER = ("manga_main_reader.py", "remote_data.py", "minor_guard.py", "textmatch.py", "video_t2s.json",
+           "minor_tags.json", "blocked_works.json")
+
+
+def build_app_db(idx, snap):
+    """The app no longer loads index.json.gz (OOM on the 512 MB instance, 2026-11-28): it queries a prebuilt
+    SQLite. Build it with the app's own builder (handoff/manga_main/builder/) and upload manga_main.sqlite.gz."""
+    import subprocess, tempfile
+    d = tempfile.mkdtemp(prefix="mmb_")
+    for f in BUILDER:
+        meta = gh("GET", "builder/" + f)
+        if not meta:
+            continue
+        if meta["git_url"].startswith("file://"):
+            raw = open(meta["git_url"][7:], "rb").read()
+        else:
+            req = urllib.request.Request(meta["git_url"], headers={"Authorization": "Bearer " + os.environ["DATA_TOKEN"],
+                                                                   "Accept": "application/vnd.github.raw", "User-Agent": "snap"})
+            raw = urllib.request.urlopen(req, timeout=300).read()
+        open(os.path.join(d, f), "wb").write(raw)
+    for name, data in (("index.json.gz", idx), ("snapshots.json.gz", snap)):
+        with gzip.open(os.path.join(d, name), "wt", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "httpx"], check=False, capture_output=True)
+    subprocess.run([sys.executable, "manga_main_reader.py", "build", "index.json.gz", "snapshots.json.gz",
+                    "manga_main.sqlite"], cwd=d, check=True)
+    raw = gzip.compress(open(os.path.join(d, "manga_main.sqlite"), "rb").read(), 9, mtime=0)
+    body = {"message": "manga_main: prebuilt SQLite", "content": base64.b64encode(raw).decode()}
+    sha = (gh("GET", "manga_main.sqlite.gz") or {}).get("sha")
+    if sha:
+        body["sha"] = sha
+    gh("PUT", "manga_main.sqlite.gz", body)
+    print(f"app SQLite: {len(raw) // 1024} KB")
 
 
 GAP = 0.8
