@@ -1,0 +1,34 @@
+name: Galgame global daily snapshots
+on:
+  schedule:
+    - cron: '10 18 * * *'
+  workflow_dispatch:
+    inputs:
+      match_limit:
+        description: New Bangumi identity validations (0 = all)
+        default: '0'
+permissions:
+  contents: read
+concurrency:
+  group: galgame-global-data
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Fetch private collector and catalog
+        env:
+          T: ${{ secrets.NOVEL_DATA_TOKEN }}
+        run: |
+          mkdir app && cd app
+          curl -sfL -H "Authorization: Bearer $T" -H 'Accept: application/vnd.github.raw' https://api.github.com/repos/he5538847-star/mangaindex-data/contents/handoff/galgame/global-tools.tgz -o tools.tgz
+          tar xzf tools.tgz && rm tools.tgz
+          curl -sfL -H "Authorization: Bearer $T" -H 'Accept: application/vnd.github.raw' https://api.github.com/repos/he5538847-star/mangaindex-data/contents/handoff/galgame/vndb_index.json.gz -o index.json.gz
+          python3 -m pip install -q httpx >/dev/null 2>&1
+      - name: Observe globally published metrics
+        working-directory: app
+        env:
+          GH_TOKEN: ${{ secrets.NOVEL_DATA_TOKEN }}
+          LIMIT: ${{ inputs.match_limit || '0' }}
+        run: python3 tools/galgame_global.py --index index.json.gz --work-dir /tmp/galgame --match-limit "$LIMIT" --publish
