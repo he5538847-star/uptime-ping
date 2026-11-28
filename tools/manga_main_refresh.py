@@ -388,7 +388,7 @@ def main():
     state, state_sha = load("state.json.gz")
     state = state or {"works": {}}
     snap, snap_sha = load("snapshots.json.gz")
-    idx_sha = (gh("GET", "index.json.gz") or {}).get("sha")
+    idx_sha = (gh("GET", "index_full_hold.json.gz") or {}).get("sha")
     works = state["works"]
 
     # 1) 人气 sweeps: 免费 (一般向) and 收费 (情色级) lists are separate on 拷贝
@@ -523,7 +523,7 @@ def main():
     global_scores(items)
     hist = dt.date(1970, 1, 1) + dt.timedelta(days=days[0]) if days else now_d
     idx = {"v": 1, "day": str(now_d), "history_start": str(hist), "windows": list(WINDOWS), "items": items}
-    n1 = save("index.json.gz", idx, idx_sha, f"manga_main index {now_d}")
+    n1 = save("index_full_hold.json.gz", idx, idx_sha, f"manga_main index {now_d}")
     n2 = save("snapshots.json.gz", encode_rows(days, rows), snap_sha, f"manga_main snapshots {now_d}")
     n3 = save("state.json.gz", state, state_sha, f"manga_main state {now_d}")
     build_app_db(idx, encode_rows(days, rows))
@@ -533,7 +533,7 @@ def main():
 
 
 # ---------------------------------------------------------------- app SQLite
-BUILDER = ("manga_main_reader.py", "remote_data.py", "minor_guard.py", "textmatch.py", "video_t2s.json",
+BUILDER = ("upload_windows.py", "manga_main_reader.py", "remote_data.py", "minor_guard.py", "textmatch.py", "video_t2s.json",
            "minor_tags.json", "blocked_works.json")
 
 
@@ -571,4 +571,8 @@ def build_app_db(idx, snap):
 GAP = 0.8
 if __name__ == "__main__":
     sys.stdout.reconfigure(line_buffering=True)
-    main()
+    if "--build-only" in sys.argv:
+        held,_=load("index_full_hold.json.gz");snap,_=load("snapshots.json.gz")
+        if not held:raise RuntimeError("held full catalog missing")
+        build_app_db(held,snap or {})
+    else:main()

@@ -4,6 +4,9 @@ on:
     - cron: "30 17 * * *"
   workflow_dispatch:
     inputs:
+      build_only:
+        description: "Build held full catalog without crawling"
+        default: "false"
       ratings:
         description: "minutes for ratings matching"
         default: "120"
@@ -16,5 +19,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: refresh
         env:
+          BUILD_ONLY: ${{ inputs.build_only || 'false' }}
           DATA_TOKEN: ${{ secrets.NOVEL_DATA_TOKEN }}
-        run: python3 tools/manga_main_refresh.py --rating-min "${{ inputs.ratings || '120' }}" 2> err.txt || { tail -c 300 err.txt | sed -E 's#https?://[^ ]+#<url>#g'; exit 1; }
+        run: |
+          if [ "$BUILD_ONLY" = "true" ]; then
+            python3 tools/manga_main_refresh.py --build-only
+          else
+            python3 tools/manga_main_refresh.py --rating-min "${{ inputs.ratings || '120' }}" 2> err.txt || { tail -c 300 err.txt | sed -E 's#https?://[^ ]+#<url>#g'; exit 1; }
+          fi
