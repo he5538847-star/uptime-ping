@@ -1,0 +1,36 @@
+name: Galgame public resource metadata
+on:
+  schedule:
+    - cron: '40 20 * * *'
+  workflow_dispatch:
+    inputs:
+      sample:
+        description: Works per additional source, metadata only
+        default: '8'
+permissions:
+  contents: read
+concurrency:
+  group: galgame-resource-metadata
+  cancel-in-progress: false
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Fetch private metadata worker
+        env:
+          T: ${{ secrets.NOVEL_DATA_TOKEN }}
+        run: |
+          mkdir app && cd app
+          curl -sfL -H "Authorization: Bearer $T" -H 'Accept: application/vnd.github.raw' https://api.github.com/repos/he5538847-star/mangaindex-data/contents/handoff/galgame/resources-tools.tgz -o tools.tgz
+          tar xzf tools.tgz && rm tools.tgz
+          for f in vndb_index.json.gz downloads.json.gz; do
+            curl -sfL -H "Authorization: Bearer $T" -H 'Accept: application/vnd.github.raw' "https://api.github.com/repos/he5538847-star/mangaindex-data/contents/handoff/galgame/$f" -o "$f"
+          done
+          python3 -m pip install -q httpx >/dev/null 2>&1
+      - name: Evaluate and match public metadata
+        working-directory: app
+        env:
+          GH_TOKEN: ${{ secrets.NOVEL_DATA_TOKEN }}
+          SAMPLE: ${{ inputs.sample || '8' }}
+        run: python3 tools/galgame_resources.py --index vndb_index.json.gz --downloads downloads.json.gz --sample "$SAMPLE" --audit 50 --publish
