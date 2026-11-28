@@ -121,6 +121,41 @@ def windows(x, s, today):
     return win
 
 
+COVER_SHARD = 500   # covers live in handoff/novel/covers/<id//500>.json.gz as {id: [mime, base64]}
+
+
+def cover_pass(ids, budget_s, limit, gap):
+    """Mirror small cover thumbnails into the data repo; Render's IP is blocked by the image CDN."""
+    shards, dirty, done = {}, set(), 0
+    start = time.time()
+    for nid in ids:
+        if done >= limit or time.time() - start > budget_s:
+            break
+        k = int(nid) // COVER_SHARD
+        if k not in shards:
+            data, sha = load(f"covers/{k}.json.gz")
+            shards[k] = [data or {}, sha]
+        if nid in shards[k][0]:
+            continue
+        n = int(nid)
+        for host in (MHOST, "https://www.linovelib.com"):
+            try:
+                req = urllib.request.Request(f"{host}/files/article/image/{n // 1000}/{n}/{n}s.jpg",
+                                             headers={"User-Agent": MUA, "Referer": host + "/"})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    mime, raw = r.headers.get("content-type", "").split(";")[0], r.read()
+                if mime.startswith("image/") and 500 < len(raw) <= 120_000:
+                    shards[k][0][nid] = [mime, base64.b64encode(raw).decode()]
+                    dirty.add(k); done += 1
+                    break
+            except Exception:
+                continue
+        time.sleep(gap)
+    for k in dirty:
+        save(f"covers/{k}.json.gz", shards[k][0], shards[k][1], "novel covers")
+    return done
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--top", type=int, default=800)
@@ -129,6 +164,7 @@ def main():
     ap.add_argument("--budget-min", type=float, default=330)
     ap.add_argument("--discover", type=int, default=150)
     ap.add_argument("--max-id", type=int, default=5800)
+    ap.add_argument("--covers", type=int, default=1500)
     a = ap.parse_args()
     index, isha = load("linovelib_index.json.gz")
     snaps, ssha = load("linovelib_snapshots.json.gz")
@@ -188,6 +224,10 @@ def main():
     index["history_start"] = min(starts) if starts else today.isoformat()
     save("linovelib_snapshots.json.gz", snaps, ssha, "novel snapshot")
     save("linovelib_index.json.gz", index, isha, "novel index refresh")
+    left = a.budget_min * 60 - (time.time() - start) - 300
+    popular = sorted(items.values(), key=lambda x: -((x.get("favs") or 0) + (x.get("rec_total") or 0)))
+    covers = cover_pass([x["id"] for x in popular], left, a.covers, 1.0) if left > 60 else 0
+    print(f"covers +{covers}")
     print(f"refreshed {ok} ok, {fail} failed, {miss} gone, {len(items)} works, {round((time.time()-start)/60)} min")
 
 
