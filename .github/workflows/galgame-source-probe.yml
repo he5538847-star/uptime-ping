@@ -1,0 +1,23 @@
+name: galgame-source-probe
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Fetch private probe code
+        env:
+          T: ${{ secrets.NOVEL_DATA_TOKEN }}
+        run: |
+          mkdir probe && cd probe
+          curl -sfL -H "Authorization: Bearer $T" -H 'Accept: application/vnd.github.raw' https://api.github.com/repos/he5538847-star/mangaindex-data/contents/handoff/galgame/source-probe.tgz -o p.tgz
+          tar xzf p.tgz && rm p.tgz
+          python3 -m pip install -q httpx pycryptodome >/dev/null 2>&1
+      - name: Probe ordinary public requests
+        working-directory: probe
+        env:
+          GH_TOKEN: ${{ secrets.NOVEL_DATA_TOKEN }}
+          PYTHONPATH: .
+        run: python3 tools/galgame_source_probe.py
