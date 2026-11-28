@@ -50,7 +50,8 @@ def save(name, data, sha, msg):
 MHOST = "https://www.bilinovel.com"
 MUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 METRICS = ("favs", "rec_total", "flowers", "rating_count", "eggs")
-WINDOWS = (1, 3, 7, 15, 30)
+WINDOWS = (1, 3, 7, 15, 30, 90, 180, 365)
+DAILY_DAYS, KEEP_DAYS = 90, 400  # daily points for 90 days, then one per ISO week, up to 400 days
 
 
 def fetch(nid):
@@ -164,17 +165,27 @@ def main():
             miss += 1
         time.sleep(a.gap)
     today = dt.date.today()
-    cut = (today - dt.timedelta(days=120)).isoformat()
+    cut = (today - dt.timedelta(days=KEEP_DAYS)).isoformat()
+    daily = (today - dt.timedelta(days=DAILY_DAYS)).isoformat()
     for x in items.values():
         s = snaps.setdefault(x["id"], {})
         if x.get("rec_total") is not None:
             s[today.isoformat()] = [x.get(m) for m in METRICS]
-        for d in [d for d in s if d < cut]:
-            del s[d]
+        weeks = {}
+        for d in sorted(s):
+            if d < cut:
+                del s[d]
+            elif d < daily:  # compact: keep the last point of each ISO week
+                wk = dt.date.fromisoformat(d).isocalendar()[:2]
+                if wk in weeks:
+                    del s[weeks[wk]]
+                weeks[wk] = d
         x["win"] = windows(x, s, today)
         x.pop("d7", None); x.pop("d30", None)
     index["items"] = sorted(items.values(), key=lambda x: int(x["id"]))
     index["snapshot"] = today.isoformat()
+    starts = [min(v) for v in snaps.values() if v]
+    index["history_start"] = min(starts) if starts else today.isoformat()
     save("linovelib_snapshots.json.gz", snaps, ssha, "novel snapshot")
     save("linovelib_index.json.gz", index, isha, "novel index refresh")
     print(f"refreshed {ok} ok, {fail} failed, {miss} gone, {len(items)} works, {round((time.time()-start)/60)} min")
