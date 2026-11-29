@@ -20,7 +20,7 @@ jobs:
           mkdir worker && cd worker
           curl -sfL -H "Authorization: Bearer $T" -H 'Accept: application/vnd.github.raw' https://api.github.com/repos/he5538847-star/mangaindex-data/contents/handoff/publication/worker.tgz -o worker.tgz
           tar xzf worker.tgz && rm worker.tgz
-          python3 -m pip install -q httpx pycryptodome >/dev/null 2>&1
+          python3 -m pip install -q httpx cryptography >/dev/null 2>&1
       - name: Observe permitted latest lists
         working-directory: worker
         env:

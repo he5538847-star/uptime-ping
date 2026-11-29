@@ -533,7 +533,7 @@ def main():
 
 
 # ---------------------------------------------------------------- app SQLite
-BUILDER = ("upload_windows.py", "manga_main_reader.py", "remote_data.py", "minor_guard.py", "textmatch.py", "video_t2s.json",
+BUILDER = ("upload_windows.py", "latest_publication.py", "manga_main_reader.py", "remote_data.py", "minor_guard.py", "textmatch.py", "video_t2s.json",
            "minor_tags.json", "blocked_works.json")
 
 
