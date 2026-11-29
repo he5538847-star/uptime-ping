@@ -1,0 +1,28 @@
+name: Hourly latest publication observations
+on:
+  schedule:
+    - cron: '10 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: publication-latest
+  cancel-in-progress: false
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Read private metadata worker
+        env:
+          T: ${{ secrets.NOVEL_DATA_TOKEN }}
+        run: |
+          mkdir worker && cd worker
+          curl -sfL -H "Authorization: Bearer $T" -H 'Accept: application/vnd.github.raw' https://api.github.com/repos/he5538847-star/mangaindex-data/contents/handoff/publication/worker.tgz -o worker.tgz
+          tar xzf worker.tgz && rm worker.tgz
+          python3 -m pip install -q httpx pycryptodome >/dev/null 2>&1
+      - name: Observe permitted latest lists
+        working-directory: worker
+        env:
+          GH_TOKEN: ${{ secrets.NOVEL_DATA_TOKEN }}
+        run: python3 tools/publication_latest.py
