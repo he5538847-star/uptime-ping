@@ -69,6 +69,37 @@ def gh(method, body=None, path=None, raw_path=None):
         return (r.content if r.status_code == 200 else None), sha
     r = httpx.put(url, headers=h, json=body, timeout=300)
     r.raise_for_status()
+    return r.json()
+
+
+PART_BYTES = 30 << 20   # Contents API PUT fails (422) near ~50MB of gzip; 30MB parts stay well under it
+
+
+def put_parts(gz, msg):
+    """Upload the db as DB_PATH.p0, .p1 ... then DB_PATH.parts (the app downloads all parts once the manifest
+    changes, so a half-finished upload is never read). Old extra parts are deleted afterwards."""
+    parts = []
+    for i in range(0, max(1, (len(gz) + PART_BYTES - 1) // PART_BYTES)):
+        name = f"{DB_PATH}.p{i}"
+        _, osha = gh("GET", path=name)
+        body = {"message": f"{msg} part {i}", "content": base64.b64encode(gz[i * PART_BYTES:(i + 1) * PART_BYTES]).decode()}
+        if osha:
+            body["sha"] = osha
+        parts.append({"name": name.rsplit("/", 1)[1], "sha": gh("PUT", body, path=name)["content"]["sha"]})
+    man = json.dumps({"parts": parts, "bytes": len(gz), "built": int(time.time())}).encode()
+    _, msha = gh("GET", path=DB_PATH + ".parts")
+    body = {"message": msg, "content": base64.b64encode(man).decode()}
+    if msha:
+        body["sha"] = msha
+    gh("PUT", body, path=DB_PATH + ".parts")
+    for i in range(len(parts), len(parts) + 20):
+        _, osha = gh("GET", path=f"{DB_PATH}.p{i}")
+        if not osha:
+            break
+        tok = os.environ["DATA_TOKEN"]
+        httpx.request("DELETE", f"https://api.github.com/repos/{REPO}/contents/{DB_PATH}.p{i}", timeout=60,
+                      headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"},
+                      json={"message": "drop old db part", "sha": osha})
 
 
 def load():
@@ -588,11 +619,7 @@ def main():
     gz, st = build_db(items)
     print("db", json.dumps(st), "gz_bytes", len(gz), flush=True)
     if os.environ.get("DATA_TOKEN"):
-        _, dsha = gh("GET", path=DB_PATH)
-        body = {"message": f"video db {st['items']}", "content": base64.b64encode(gz).decode()}
-        if dsha:
-            body["sha"] = dsha
-        gh("PUT", body, path=DB_PATH)
+        put_parts(gz, f"video db {st['items']}")
     else:
         open(os.environ.get("DB_OUT", "/tmp/video.sqlite.gz"), "wb").write(gz)
 
