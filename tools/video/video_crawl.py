@@ -153,12 +153,21 @@ def upsert(items, it, chan):
     return x
 
 
+_backoff = {}
+
+
 def safe(fn, *a):
     try:
-        return fn(*a)
+        r = fn(*a)
+        _backoff.clear()
+        return r
     except Exception as e:  # noqa: BLE001
         m = re.match(r"([\w.-]+) (\d{3})$", str(e))
         bump("err:" + (f"{m.group(1)}:{m.group(2)}" if m else type(e).__name__))
+        if m and m.group(2) in ("403", "429"):          # the site is pushing back: wait 30s, 60s, 120s... (max 5 min)
+            n = _backoff[m.group(1)] = _backoff.get(m.group(1), 0) + 1
+            bump("backoff:" + m.group(1))
+            time.sleep(min(300, 30 * 2 ** (n - 1)))
         return None
 
 
@@ -200,9 +209,9 @@ def _pagers():
     return out
 
 
-MAX_ITEMS = int(os.environ.get("VIDEO_MAX_ITEMS", "120000"))
+MAX_ITEMS = int(os.environ.get("VIDEO_MAX_ITEMS", "200000"))
 # per-site catalog caps (the full catalogs are 300k+; this keeps the prebuilt db ~100k titles / <50 MB gz)
-SRC_CAP = {"hanime": 20000, "missav": 25000, "kanav": 30000, "mrds": 15000, "cg51": 10000, "pinse": 15000, "xsj": 10000}
+SRC_CAP = {"hanime": 30000, "missav": 70000, "kanav": 60000, "mrds": 25000, "cg51": 15000, "pinse": 25000, "xsj": 15000}
 SRC_CAP.update(json.loads(os.environ.get("VIDEO_SRC_CAP", "{}")))
 SRC_CAP_DEFAULT = 10000
 
@@ -281,10 +290,15 @@ def crawl_lists(items, cursors):
                 s_["fails"] = 0
                 ids = [g.get("id") for g in got]
                 if not got or ids == s_["prev"]:
-                    c["done"], c["end"] = True, c["p"]
-                    bump(f"catalog_done:{key}")
-                    walk.remove(pg)
+                    s_["empty"] = s_.get("empty", 0) + 1
+                    if s_["empty"] >= 3:
+                        c["done"], c["end"] = True, c["p"]
+                        bump(f"catalog_done:{key}")
+                        walk.remove(pg)
+                    else:
+                        c["p"] += 1
                     continue
+                s_["empty"] = 0
                 s_["prev"] = ids
                 c["p"] += 1
 
@@ -536,6 +550,12 @@ def main():
     items, streams = data.get("items", {}), data.get("streams", {})
     FANZA_PAT.update(data.get("fanza_pat") or {})
     cursors = data.get("cursors") or {}
+    # a list marked finished is re-checked every 3 days from where it stopped (sites keep growing; a single bad
+    # page used to end missav:new at p845 for good)
+    for k, c in cursors.items():
+        if c.get("done") and TODAY - c.get("checked", 0) >= 3:
+            c.update(done=False, checked=TODAY)
+            bump("catalog_reopen:" + k)
     play = os.environ.get("VIDEO_STREAMS") == "1"   # in-site playback is off: no token refresh
     if play:
         hanime_streams(items, streams, .25)
