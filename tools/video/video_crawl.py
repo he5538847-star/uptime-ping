@@ -67,9 +67,25 @@ def gh(method, body=None, path=None, raw_path=None):
         meta = httpx.get(url, headers=h, timeout=60)
         sha = meta.json().get("sha") if meta.status_code == 200 else None
         return (r.content if r.status_code == 200 else None), sha
-    r = httpx.put(url, headers=h, json=body, timeout=300)
-    r.raise_for_status()
-    return r.json()
+    # 12-03: GitHub often answers 409 (sha moved) or 502/504 on big PUTs; a failure here used to kill the run
+    # after an hour of crawling. Retry with a fresh sha and backoff.
+    for attempt in range(6):
+        try:
+            r = httpx.put(url, headers=h, json=body, timeout=300)
+        except httpx.HTTPError:
+            r = None
+        if r is not None and r.status_code < 300:
+            return r.json()
+        if r is not None and r.status_code not in (409, 422, 500, 502, 503, 504):
+            r.raise_for_status()
+        time.sleep(5 * (attempt + 1))
+        meta = httpx.get(url, headers=h, timeout=60)
+        if meta.status_code == 200:
+            body = dict(body, sha=meta.json().get("sha"))
+        else:
+            body = {k: v for k, v in body.items() if k != "sha"}
+    r.raise_for_status() if r is not None else None
+    raise RuntimeError("PUT failed after retries")
 
 
 PART_BYTES = 30 << 20   # Contents API PUT fails (422) near ~50MB of gzip; 30MB parts stay well under it
