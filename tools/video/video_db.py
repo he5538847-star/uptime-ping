@@ -33,8 +33,35 @@ FACETS = vi.FACETS
 SCHEMA = """
 CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE v(rid INTEGER PRIMARY KEY, uid TEXT, src TEXT, xscore REAL, hay TEXT, title_n TEXT, codes TEXT,
-               rel TEXT, card TEXT, detail TEXT, mx TEXT);
+               rel TEXT, card TEXT, detail TEXT, mx TEXT, description TEXT NOT NULL,
+               description_n TEXT NOT NULL, tags_n TEXT NOT NULL);
+CREATE TABLE video_lookup(rid INTEGER PRIMARY KEY, hay TEXT NOT NULL, title_n TEXT NOT NULL, codes TEXT NOT NULL);
+CREATE INDEX video_lookup_codes ON video_lookup(codes);
+CREATE VIRTUAL TABLE video_fts USING fts5(title, description, tags, tokenize='trigram');
+CREATE TRIGGER video_fts_insert AFTER INSERT ON v BEGIN
+    INSERT INTO video_lookup VALUES(new.rid, new.hay, new.title_n, new.codes);
+    INSERT INTO video_fts(rowid, title, description, tags)
+    VALUES(new.rid, new.title_n, new.description_n || char(10) || new.description, new.tags_n);
+END;
+CREATE TRIGGER video_fts_delete AFTER DELETE ON v BEGIN
+    DELETE FROM video_lookup WHERE rid=old.rid;
+    DELETE FROM video_fts WHERE rowid=old.rid;
+END;
+CREATE TRIGGER video_fts_update AFTER UPDATE OF rid, hay, title_n, codes, description, description_n, tags_n ON v BEGIN
+    DELETE FROM video_lookup WHERE rid=old.rid;
+    INSERT INTO video_lookup VALUES(new.rid, new.hay, new.title_n, new.codes);
+    DELETE FROM video_fts WHERE rowid=old.rid;
+    INSERT INTO video_fts(rowid, title, description, tags)
+    VALUES(new.rid, new.title_n,
+        CASE WHEN new.description<>old.description AND new.description_n=old.description_n THEN new.description
+             ELSE new.description_n || char(10) || new.description END, new.tags_n);
+END;
 CREATE TABLE f(facet TEXT, val TEXT, rid INTEGER);
+CREATE TABLE inferred_tag(
+    tag TEXT NOT NULL, rid INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'inferred',
+    PRIMARY KEY(tag,rid)
+) WITHOUT ROWID;
+CREATE INDEX inferred_tag_rid ON inferred_tag(rid,tag);
 CREATE TABLE m(w TEXT, rid INTEGER, score REAL, score_w, heat REAL, heat_w, rating REAL, rating_w, likes REAL, likes_w,
                new REAL, new_w, views REAL, views_w, PRIMARY KEY(w, rid)) WITHOUT ROWID;
 CREATE TABLE alias(uid TEXT PRIMARY KEY, rid INTEGER) WITHOUT ROWID;
@@ -42,6 +69,7 @@ CREATE TABLE alias(uid TEXT PRIMARY KEY, rid INTEGER) WITHOUT ROWID;
 INDEXES = """
 CREATE INDEX f_fv ON f(facet, val, rid);
 CREATE INDEX f_fr ON f(facet, rid, val);
+CREATE INDEX v_date ON v(substr(json_extract(card,'$.date'),1,10));
 """
 
 
@@ -88,6 +116,24 @@ def build(raw_items, path, built=None, now=None):
         vi.hanime_stream = keep
 
 
+_INFERRED_SYNONYMS = {
+    "不戴胸围": ("不戴胸围", "不戴胸罩", "不穿胸罩", "不穿奶罩", "ノーブラ"),
+}
+
+
+def _inferred_tags(rows):
+    labels = set()
+    for row in rows:
+        text = " ".join((row.get("title") or "", row.get("desc") or ""))
+        search_text = vi.qnorm(text)
+        for label, variants in _INFERRED_SYNONYMS.items():
+            if any(vi.qnorm(v) in search_text for v in variants):
+                labels.add(label)
+        if vi.re.search(r"\bno[\s-]+bra\b", text, vi.re.I):
+            labels.add("不戴胸围")
+    return sorted(labels)
+
+
 def _build(raw_items, path, built, now, today):
     xs = vi.prepare(raw_items)
     path = Path(path)
@@ -100,7 +146,13 @@ def _build(raw_items, path, built, now, today):
         card = vi._card(dict(x, _alt_rows=x.get("_alt_rows", [])))
         card.pop("playable", None)
         card["origin"] = origin(x["src"], x["id"])
+        descriptions = list(dict.fromkeys(row["desc"] for row in [x, *x.get("_alt_rows", [])] if row.get("desc")))
+        description = "\n".join(descriptions)
         det = vi.detail_card(x)
+        det["desc"] = descriptions[0] if descriptions else ""
+        inferred = _inferred_tags([x, *x.get("_alt_rows", [])])
+        con.executemany("INSERT INTO inferred_tag(tag,rid) VALUES(?,?)", ((tag, rid) for tag in inferred))
+        det["inferred_tags"] = inferred
         for b in det.get("breakdown", []):
             if b.get("s"):
                 b["origin"] = origin(b["s"], b["id"])
@@ -109,7 +161,8 @@ def _build(raw_items, path, built, now, today):
         rel = {"p": sorted(x["_people"]), "c": sorted(x["_codes"]), "t": x.get("title") or "",
                "g": x.get("tags") or [], "o": x.get("orig") or ""}
         vrows.append((rid, x["uid"], x["src"], x.get("xscore") or 0, x["_hay"], x["_title"],
-                      " ".join(sorted(x["_codes"])), _j(rel), _j(card), _j(det), _j(_mx(x))))
+                      " ".join(sorted(x["_codes"])), _j(rel), _j(card), _j(det), _j(_mx(x)), description,
+                      "\n".join(vi.qnorm(d) for d in descriptions), "\n".join(vi.qnorm(t) for t in x["tags"])))
         for fct in FACETS:
             for val in dict.fromkeys(vi._fval(x, fct)):
                 frows.append((fct, str(val), rid))
@@ -128,8 +181,9 @@ def _build(raw_items, path, built, now, today):
             _flush(con, vrows, frows, mrows, arows)
     _flush(con, vrows, frows, mrows, arows)
     con.executescript(INDEXES)
+    con.execute("INSERT INTO video_fts(video_fts) VALUES('optimize')")
     meta = {"built": built or now, "today": today, "bias": vi._BIAS, "xt": vi._XT, "count": len(xs),
-            "history_ready": any(len(x.get("h") or []) > 1 for x in xs)}
+            "description_fts": True, "video_lookup": True, "inferred_tags": True, "history_ready": any(len(x.get("h") or []) > 1 for x in xs)}
     con.executemany("INSERT INTO meta VALUES(?,?)", [(k, _j(v)) for k, v in meta.items()])
     con.commit()
     con.execute("ANALYZE")
@@ -140,7 +194,7 @@ def _build(raw_items, path, built, now, today):
 
 
 def _flush(con, vrows, frows, mrows, arows):
-    con.executemany("INSERT INTO v VALUES(?,?,?,?,?,?,?,?,?,?,?)", vrows)
+    con.executemany("INSERT INTO v VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", vrows)
     con.executemany("INSERT INTO f VALUES(?,?,?)", frows)
     con.executemany(f"INSERT INTO m VALUES({','.join('?' * (2 + 2 * len(MCOLS)))})", mrows)
     con.executemany("INSERT OR IGNORE INTO alias VALUES(?,?)", arows)
