@@ -121,8 +121,16 @@ def put_parts(gz, msg):
 
 def _load_state(file):
     import ijson
+    # Match json.loads' shared field-name storage: ijson otherwise allocates
+    # every key again for every catalog row (hundreds of MiB at this scale).
+    keys = {}
+    class SharedKeys(dict):
+        __slots__ = ()
+        def __setitem__(self, key, value):
+            key = keys.setdefault(key, key) if len(keys) < 1024 else keys.get(key, key)
+            super().__setitem__(key, value)
     with gzip.GzipFile(fileobj=file, mode="rb") as unpacked:
-        return next(ijson.items(unpacked, "", use_float=True))
+        return next(ijson.items(unpacked, "", use_float=True, map_type=SharedKeys))
 
 
 def load():
