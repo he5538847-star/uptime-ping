@@ -150,6 +150,20 @@ def text(s):
     return html.unescape(html.unescape(re.sub(r"<[^>]+>", "", s or ""))).strip()
 
 
+_META_ATTR = re.compile(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+
+
+def _page_description(page):
+    """Read publisher-provided description metadata when the detail page has it."""
+    fields = {}
+    for tag in re.findall(r"""<meta\b(?:[^>"']|"[^"]*"|'[^']*')*>""", page, re.I):
+        attrs = {k.lower(): a or b for k, a, b in _META_ATTR.findall(tag)}
+        key = (attrs.get("property") or attrs.get("name") or "").lower()
+        if key in ("og:description", "description") and attrs.get("content"):
+            fields.setdefault(key, text(attrs["content"]))
+    return fields.get("og:description") or fields.get("description") or ""
+
+
 def img(url):
     if not url:
         return ""
@@ -225,7 +239,7 @@ def hanime_detail_parse(page, vid):
     sources = {}
     for url, size in re.findall(r'<source src="([^"]+)" type="video/mp4" size="(\d+)"', page):
         sources[size] = html.unescape(url)
-    desc = meta("og:description")
+    desc = _page_description(page)
     genre = ""
     gm = re.search(r'genre=([^"&]+)"[^>]*>\s*([^<]+)<', page)
     banned = any(t in HANIME_BANNED_GENRES for t in tags) or "AI生成" in page[:4000]
@@ -331,7 +345,7 @@ def missav_detail_parse(page, code):
     streams = dict(re.findall(r"(\w+)='(https://[^']+\.m3u8)'", unpacked))
     return {"src": "missav", "id": code, "code": text(field("番号")) or code.upper(),
             "title": html.unescape(og.group(1)) if og else code.upper(),
-            "jp_title": text(field("标题")), "cover": f"https://d.surrit.com/{code}/cover-n.jpg",
+            "jp_title": text(field("标题")), "desc": _page_description(page), "cover": f"https://d.surrit.com/{code}/cover-n.jpg",
             "date": date.group(1) if date else "", "actresses": links("女优"), "tags": genres,
             "maker": ", ".join(links("发行商")), "director": ", ".join(links("导演")),
             "label": ", ".join(links("标籤")),
@@ -405,10 +419,9 @@ def typecho_detail_parse(page, src, pid):
         tags += [x for x in html.unescape(tn).split(",") if x]
     videos = [u.replace("\\/", "/") for u in re.findall(r'"video":\{"url":"([^"]+)"', page)]
     date = re.search(r'article:published_time" content="([^"]+)"', page)
-    desc = re.search(r'<meta property="og:description" content="([^"]*)"', page)
     whitelisted = bool(set(cats) & set(sections.values())) if cats else True
     return {"src": src, "id": pid, "title": t, "tags": list(dict.fromkeys(tags))[:20], "cats": cats,
-            "date": (date.group(1) if date else "")[:10], "desc": html.unescape(desc.group(1)) if desc else "",
+            "date": (date.group(1) if date else "")[:10], "desc": _page_description(page),
             "banned": (not post_allowed(t, cats, forbidden)) or not whitelisted,
             "_hls_list": videos, "origin": f"{family(src)[0]}/archives/{pid}/"}
 
@@ -511,7 +524,8 @@ def kanav_detail_parse(page, pid):
     forbidden = {"自拍泄密", "探花约炮", "主播录制", "吃瓜爆料", "流出自拍", "自拍流出"}
     cover = re.search(r'<meta property="og:image" content="([^"]+)"', page)
     return {"src": "kanav", "id": pid, "title": title, "actresses": [x for x in (vd.get("vod_actor") or "").split(",") if x],
-            "tags": [x for x in (vd.get("vod_class") or "").split(",") if x], "cover": img(cover.group(1)) if cover else "",
+            "tags": [x for x in (vd.get("vod_class") or "").split(",") if x],
+            "desc": text(vd.get("vod_content") or "") or _page_description(page), "cover": img(cover.group(1)) if cover else "",
             "banned": bool(TITLE_BANNED.search(title)) or (j.get("type_id") in (21, 22, 30, 31, 32)),
             "_hls": url if url.startswith("https://") else "", "origin": f"{KANAV_HOST}/index.php/vod/play/id/{pid}/sid/1/nid/1.html"}
 
@@ -572,7 +586,8 @@ def pinse_detail_parse(page, pid):
     return {"src": "pinse", "id": pid, "title": title, "cover": img((ld.get("thumbnailUrl") or [""])[0]),
             "views": stats.get("WatchAction", 0), "likes": stats.get("LikeAction", 0),
             "date": (ld.get("uploadDate") or "")[:10], "author": (ld.get("author") or {}).get("name", ""),
-            "tags": [], "banned": banned, "origin": f"{PINSE_HOST}/v/{pid}"}
+            "tags": [], "desc": text(ld.get("description") or "") or _page_description(page),
+            "banned": banned, "origin": f"{PINSE_HOST}/v/{pid}"}
 
 
 def pinse_detail(pid):
@@ -638,6 +653,7 @@ def xsj_detail_parse(page, pid):
     title = vd.get("vod_name") or ""
     url = j.get("url") or ""
     return {"src": "xsj", "id": pid, "title": title, "tags": [], "maker": vd.get("vod_class") or "",
+            "desc": text(vd.get("vod_content") or "") or _page_description(page),
             "banned": bool(TITLE_BANNED.search(title) or SELFSHOT_BANNED.search(title)) or "萝莉" in (vd.get("vod_class") or "")
             or "猛料" in (vd.get("vod_class") or ""),
             "_hls": url if url.startswith("https://") else "", "origin": f"{XSJ_HOST}/index.php/vod/play/id/{pid}/sid/1/nid/1.html"}

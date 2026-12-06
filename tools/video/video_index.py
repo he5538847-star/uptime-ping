@@ -20,6 +20,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 import httpx
@@ -124,7 +125,10 @@ def title_tags(title):
 _T2S = json.loads((Path(__file__).with_name("video_t2s.json")).read_text(encoding="utf8")) \
     if Path(__file__).with_name("video_t2s.json").exists() else {}
 _T2S_TABLE = str.maketrans(_T2S)
-CODE_RE = re.compile(r"(?<![A-Za-z0-9])(FC2[-_ ]?PPV|[A-Za-z]{2,6})[-_ ]?0*(\d{2,7})(?![0-9])", re.I)
+_CODE_PATTERN = r"(FC2[-_\s]*PPV|[A-Z]{2,6})[-_\s]*0*([0-9]{2,7})"
+CODE_RE = re.compile(r"(?<![A-Za-z0-9])" + _CODE_PATTERN + r"(?![0-9])", re.I | re.ASCII)
+_CODE_QUERY_RE = re.compile(_CODE_PATTERN, re.I | re.ASCII)
+_CODE_DASHES = str.maketrans(dict.fromkeys("‐‑‒–—−", "-"))
 NOT_CODE = {"HD", "FHD", "MP", "H", "X", "AV", "VR", "TOP", "NO", "PART", "EP", "VOL", "CH", "S", "PT", "THE", "CD", "BD", "DVD"}
 # query synonyms: any of these finds the others (applied after 繁->简)
 SYNONYMS = [{"人妻", "少妇", "人夫"}, {"中字", "中文字幕", "中文"}, {"无码", "無碼", "无修正", "uncensored"},
@@ -143,13 +147,23 @@ def t2s(s):
 
 
 def qnorm(s):
-    return hg._norm(t2s(s))
+    return hg._norm(textmatch.simplify(s))
+
+
+def _code_text(s):
+    return unicodedata.normalize("NFKC", s or "").translate(_CODE_DASHES)
+
+
+def query_code(s):
+    """Normalize a query consisting entirely of a catalog code."""
+    value = _code_text(s).strip()
+    return code_of(value) if _CODE_QUERY_RE.fullmatch(value) else ""
 
 
 def code_of(s):
     """番号 from free text: 'ssni888' / 'SSNI 00888' / '[中字]SSNI-888-C' -> 'SSNI-888'; FC2-PPV-1234567."""
-    for m in CODE_RE.finditer(s or ""):
-        p = re.sub(r"[-_ ]", "-", m.group(1).upper())
+    for m in CODE_RE.finditer(_code_text(s)):
+        p = "FC2-PPV" if m.group(1).upper().startswith("FC2") else m.group(1).upper()
         if p in NOT_CODE or (p.isalpha() and len(m.group(2)) > 5 and not p.startswith("FC2")):
             continue
         return f"{p}-{int(m.group(2)):03d}"
@@ -342,11 +356,11 @@ def prepare(raw_items):
             x["actresses"] = fz["a"]
         if fz.get("mk") and not x.get("maker"):
             x["maker"] = fz["mk"]
-        if x["src"] in ("missav", "kanav", "xsj"):
-            x["code"] = code_of(x.get("code") or "") or code_of(x.get("title") or "") if x["src"] != "kanav" or \
-                any(c in ("kanav-1", "kanav-2", "kanav-3") for c in x.get("chan") or []) else (x.get("code") or "")
-        else:
-            x["code"] = ""
+        code = code_of(x.get("code"))
+        if not code and (x["src"] in ("missav", "xsj") or x["src"] == "kanav"
+                         and any(c in ("kanav-1", "kanav-2", "kanav-3") for c in x.get("chan") or [])):
+            code = code_of(x.get("title"))
+        x["code"] = code
         rows.append(x)
     # dedupe by 番号: missav card wins (richest metadata), others become alts
     pri = {"missav": 0, "kanav": 1, "xsj": 2, "mrds": 3, "cg51": 4, "pinse": 5, "hanime": 6}

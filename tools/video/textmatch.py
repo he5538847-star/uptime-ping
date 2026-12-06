@@ -6,6 +6,18 @@ Sections normalize text by dropping spaces/punctuation, which turns "初音岛3 
 """
 
 
+from functools import lru_cache
+
+from opencc import OpenCC
+
+_SIMPLIFY = OpenCC("t2s").convert
+
+
+@lru_cache(maxsize=8192)
+def simplify(value):
+    return _SIMPLIFY(value or "")
+
+
 def ascii_short(term):
     return bool(term) and 1 <= len(term) <= 2 and term.isascii() and term.isalnum()
 

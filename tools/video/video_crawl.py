@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import httpx  # noqa: E402
 import video_reader as vr  # noqa: E402
+from video_index import code_of as norm_code  # noqa: E402
 
 REPO = os.environ.get("DATA_REPO", "he5538847-star/mangaindex-data")
 PATH = "handoff/video/video_state.json.gz"         # crawler state (full catalog, cursors); the app never reads it
@@ -129,19 +130,6 @@ def load():
     if raw and raw[:2] == b"\x1f\x8b":
         return json.loads(gzip.decompress(raw)), sha
     return {"items": {}, "streams": {}}, sha
-
-
-CODE2 = re.compile(r"(?<![A-Za-z0-9])(FC2[-_ ]?PPV|[A-Za-z]{2,6})[-_ ]?0*(\d{2,7})(?![0-9])", re.I)
-NOT_CODE = {"HD", "FHD", "MP", "H", "X", "AV", "VR", "TOP", "NO", "PART", "EP", "VOL", "CH", "S", "PT", "THE", "CD", "BD", "DVD"}
-
-
-def norm_code(s):
-    for m in CODE2.finditer(s or ""):
-        p = re.sub(r"[-_ ]", "-", m.group(1).upper())
-        if p in NOT_CODE or (p.isalpha() and len(m.group(2)) > 5 and not p.startswith("FC2")):
-            continue
-        return f"{p}-{int(m.group(2)):03d}"
-    return ""
 
 
 def snap(x):
@@ -358,9 +346,10 @@ def _apply_detail(x, d, streams):
     if d.get("banned"):
         x["banned"] = True
         return
-    for k in ("tags", "actresses", "maker", "director", "label", "jp_title", "desc"):
+    x["desc"] = d.get("desc") or ""
+    for k in ("tags", "actresses", "maker", "director", "label", "jp_title"):
         if d.get(k):
-            x[k] = d[k] if k != "desc" else d[k][:300]
+            x[k] = d[k]
     if d.get("code"):
         x["code"] = norm_code(d["code"]) or x.get("code", "")
     if d.get("views"):
@@ -381,11 +370,13 @@ def details(items, streams):
     by = {}
     for x in items.values():
         if x["src"] in ("missav", "hanime", "kanav", "mrds", "cg51", "pinse", "xsj") and not x.get("banned") \
-                and (not x.get("dt") or x["dt"] < TODAY - 30):
+                and (not x.get("dt") or x["dt"] < TODAY - 30 or not x.get("description_checked")) \
+                and (not x.get("detail_retry") or x["detail_retry"] <= TODAY):
             by.setdefault(x["src"], []).append(x)
 
     def work(src, todo):
-        todo.sort(key=lambda x: (bool(x.get("dt")), -(x.get("views") or 0) - (1e9 if x.get("first") == TODAY else 0)))
+        todo.sort(key=lambda x: (bool(x.get("dt")), bool(x.get("description_checked")),
+                                 x.get("detail_retry", 0), -(x.get("views") or 0)))
         fails = 0
         for x in todo[:cap]:
             if over(.72) or fails >= 15:
@@ -395,10 +386,15 @@ def details(items, streams):
             if src == "hanime":
                 vr._cache.pop("hd:" + x["id"], None)
             d = safe(_raw_detail, src, x["id"])
-            if d is None:
+            if d is None or (not d.get("title") and not d.get("banned")):
+                attempts = x["detail_attempts"] = min(5, x.get("detail_attempts", 0) + 1)
+                x["detail_retry"] = TODAY + min(14, 2 ** (attempts - 1))
                 fails += 1
                 continue
             fails = 0
+            x.pop("detail_attempts", None)
+            x.pop("detail_retry", None)
+            x["description_checked"] = True
             _apply_detail(x, d, streams)
     with cf.ThreadPoolExecutor(max_workers=len(by) or 1) as ex:
         list(ex.map(lambda kv: work(*kv), by.items()))
