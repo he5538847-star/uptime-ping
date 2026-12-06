@@ -606,6 +606,17 @@ def fanza(items):
 DB_PATH = "handoff/video/video.sqlite.gz"
 
 
+def _release_memory():
+    import gc
+    gc.collect()
+    # Linux/glibc retains free buffers from HTTP JSON/base64 serialization.
+    # Return those pages before the next large phase where supported.
+    import ctypes
+    trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+    if trim is not None:
+        trim(0)
+
+
 def build_db(items):
     """prebuilt SQLite for the web app (video_db): the app never loads the crawler JSON."""
     import shutil
@@ -619,8 +630,7 @@ def build_db(items):
         # The state has already been saved; release it before compression and
         # base64 uploads, which otherwise overlap the entire catalog in RAM.
         items.clear()
-        import gc
-        gc.collect()
+        _release_memory()
         compressed = db.with_suffix(".sqlite.gz")
         with db.open("rb") as src, gzip.open(compressed, "wb", compresslevel=6) as dest:
             shutil.copyfileobj(src, dest, length=1 << 20)
@@ -676,6 +686,7 @@ def main():
     del out
     if "body" in locals():
         del body
+    _release_memory()
     gz, st = build_db(items)
     print("db", json.dumps(st), "gz_bytes", len(gz), flush=True)
     if os.environ.get("DATA_TOKEN"):
