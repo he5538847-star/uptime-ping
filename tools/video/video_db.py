@@ -136,6 +136,9 @@ def _inferred_tags(rows):
 
 def _build(raw_items, path, built, now, today, *, consume=False):
     xs = vi.prepare(raw_items, copy_rows=not consume, search_fields=False)
+    history_ready = any(len(x.get("h") or []) > 1 for x in xs)
+    if consume:
+        raw_items.clear()
     path = Path(path)
     path.unlink(missing_ok=True)
     con = sqlite3.connect(path)
@@ -182,11 +185,13 @@ def _build(raw_items, path, built, now, today, *, consume=False):
             x.pop(key, None)
         if len(vrows) >= 500:
             _flush(con, vrows, frows, mrows, arows)
+        if consume:
+            xs[rid - 1] = None
     _flush(con, vrows, frows, mrows, arows)
     con.executescript(INDEXES)
     con.execute("INSERT INTO video_fts(video_fts) VALUES('optimize')")
     meta = {"built": built or now, "today": today, "bias": vi._BIAS, "xt": vi._XT, "count": len(xs),
-            "description_fts": True, "video_lookup": True, "inferred_tags": True, "history_ready": any(len(x.get("h") or []) > 1 for x in xs)}
+            "description_fts": True, "video_lookup": True, "inferred_tags": True, "history_ready": history_ready}
     con.executemany("INSERT INTO meta VALUES(?,?)", [(k, _j(v)) for k, v in meta.items()])
     con.commit()
     con.execute("ANALYZE")
