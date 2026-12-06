@@ -528,11 +528,11 @@ def _hay(x):
 
 def _relevance_fields(x):
     rows = [x] + x.get("_alt_rows", [])
-    x["_hay"] = qnorm(" ".join(" ".join([m.get("title") or "", m.get("jp_title") or "", m.get("code") or "", m.get("id") or "",
+    x["_hay"] = qnorm(" ".join(" ".join([m.get("title") or "", m.get("localized_title") or "", m.get("jp_title") or "", m.get("code") or "", m.get("id") or "",
                                          " ".join(m.get("actresses") or []), m.get("maker") or "", m.get("label") or "",
                                          m.get("director") or "", " ".join(m.get("tags") or []), m.get("author") or ""])
                                for m in rows) + " " + " ".join(x.get("tags") or []))
-    x["_title"] = " ".join(qnorm(m.get("title")) + " " + qnorm(m.get("jp_title")) for m in rows)
+    x["_title"] = " ".join(qnorm(m.get(field)) for m in rows for field in ("title", "localized_title", "jp_title"))
     people = set()
     for m in rows:
         people |= {qnorm(a) for a in m.get("actresses") or []}
@@ -810,7 +810,7 @@ def detail_card(x):
         br.append({"src": SRC_LABEL.get(m["src"], m["src"]), "views": m.get("views") or 0,
                    "like_pct": m.get("like_pct"), "id": m["id"], "s": m["src"]})
     c |= {"breakdown": br, "director": x.get("director") or "", "label": x.get("label") or "",
-          "jp_title": x.get("jp_title") or "", "desc": x.get("desc") or ""}
+          "jp_title": x.get("jp_title") or "", "localized_title": x.get("localized_title") or "", "desc": x.get("desc") or ""}
     return c
 
 

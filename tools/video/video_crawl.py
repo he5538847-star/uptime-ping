@@ -347,7 +347,7 @@ def _apply_detail(x, d, streams):
         x["banned"] = True
         return
     x["desc"] = d.get("desc") or ""
-    for k in ("tags", "actresses", "maker", "director", "label", "jp_title"):
+    for k in ("tags", "actresses", "maker", "director", "label", "jp_title", "localized_title"):
         if d.get(k):
             x[k] = d[k]
     if d.get("code"):
@@ -370,12 +370,13 @@ def details(items, streams):
     by = {}
     for x in items.values():
         if x["src"] in ("missav", "hanime", "kanav", "mrds", "cg51", "pinse", "xsj") and not x.get("banned") \
-                and (not x.get("dt") or x["dt"] < TODAY - 30 or not x.get("description_checked")) \
+                and (not x.get("dt") or x["dt"] < TODAY - 30 or not x.get("description_checked")
+                     or (x["src"] == "missav" and not x.get("localized_detail_checked"))) \
                 and (not x.get("detail_retry") or x["detail_retry"] <= TODAY):
             by.setdefault(x["src"], []).append(x)
 
     def work(src, todo):
-        todo.sort(key=lambda x: (bool(x.get("dt")), bool(x.get("description_checked")),
+        todo.sort(key=lambda x: (bool(x.get("dt")), bool(x.get("description_checked")) and (src != "missav" or bool(x.get("localized_detail_checked"))),
                                  x.get("detail_retry", 0), -(x.get("views") or 0)))
         fails = 0
         for x in todo[:cap]:
@@ -395,6 +396,8 @@ def details(items, streams):
             x.pop("detail_attempts", None)
             x.pop("detail_retry", None)
             x["description_checked"] = True
+            if src == "missav":
+                x["localized_detail_checked"] = True
             _apply_detail(x, d, streams)
     with cf.ThreadPoolExecutor(max_workers=len(by) or 1) as ex:
         list(ex.map(lambda kv: work(*kv), by.items()))
@@ -577,15 +580,18 @@ DB_PATH = "handoff/video/video.sqlite.gz"
 
 def build_db(items):
     """prebuilt SQLite for the web app (video_db): the app never loads the crawler JSON."""
+    import shutil
     import tempfile
+    from pathlib import Path
     import video_db
-    d = tempfile.mkdtemp()
-    db = os.path.join(d, "video.sqlite")
-    st = video_db.build(items, db)
-    with open(db, "rb") as f:
-        gz = gzip.compress(f.read(), 6)
-    os.unlink(db)
-    return gz, st
+
+    with tempfile.TemporaryDirectory() as work:
+        db = Path(work) / "video.sqlite"
+        stats = video_db.build(items, db)
+        compressed = db.with_suffix(".sqlite.gz")
+        with db.open("rb") as src, gzip.open(compressed, "wb", compresslevel=6) as dest:
+            shutil.copyfileobj(src, dest, length=1 << 20)
+        return compressed.read_bytes(), stats
 
 
 def main():
