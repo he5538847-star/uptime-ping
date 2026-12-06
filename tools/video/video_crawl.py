@@ -616,6 +616,11 @@ def build_db(items):
     with tempfile.TemporaryDirectory() as work:
         db = Path(work) / "video.sqlite"
         stats = video_db.build(items, db, consume=True)
+        # The state has already been saved; release it before compression and
+        # base64 uploads, which otherwise overlap the entire catalog in RAM.
+        items.clear()
+        import gc
+        gc.collect()
         compressed = db.with_suffix(".sqlite.gz")
         with db.open("rb") as src, gzip.open(compressed, "wb", compresslevel=6) as dest:
             shutil.copyfileobj(src, dest, length=1 << 20)
