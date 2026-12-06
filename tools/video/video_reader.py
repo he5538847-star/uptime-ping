@@ -332,20 +332,28 @@ def unpack_packer(src):
 
 
 def missav_detail_parse(page, code):
-    def field(label):
-        m = re.search(r"<span>%s:</span>(.*?)</div>" % label, page, re.S)
-        return m.group(1) if m else ""
+    def field(*labels):
+        for label in labels:
+            m = re.search(r"<span[^>]*>\s*" + re.escape(label) + r"\s*[:：]\s*</span>(.*?)</div>", page, re.S)
+            if m:
+                return m.group(1)
+        return ""
     def links(label):
         return [text(x) for x in re.findall(r"<a [^>]*>(.*?)</a>", field(label), re.S)]
     og = re.search(r'<meta property="og:title" content="([^"]*)"', page)
     cover = re.search(r'<meta property="og:image" content="([^"]*)"', page)
     date = re.search(r'<time datetime="[^"]*" class="font-medium">([^<]+)</time>', field("发行日期") or page)
     genres = links("类型")
+    localized_title = text(field("中文标题", "中文標題", "中文片名")) or (html.unescape(og.group(1)) if og else "")
+    japanese_title = text(field("日文标题", "日文標題", "原标题", "原標題", "标题", "標題"))
+    description = text(field("中文简介", "中文簡介", "简介", "簡介", "剧情简介", "劇情簡介")) or _page_description(page)
+    if description in (localized_title, japanese_title):
+        description = ""
     unpacked = unpack_packer(page[page.find("eval(function(p,a,c,k,e,d)"):] if "eval(function(p,a,c,k,e,d)" in page else "")
     streams = dict(re.findall(r"(\w+)='(https://[^']+\.m3u8)'", unpacked))
     return {"src": "missav", "id": code, "code": text(field("番号")) or code.upper(),
             "title": html.unescape(og.group(1)) if og else code.upper(),
-            "jp_title": text(field("标题")), "desc": _page_description(page), "cover": f"https://d.surrit.com/{code}/cover-n.jpg",
+            "jp_title": japanese_title, "localized_title": localized_title, "desc": description, "cover": f"https://d.surrit.com/{code}/cover-n.jpg",
             "date": date.group(1) if date else "", "actresses": links("女优"), "tags": genres,
             "maker": ", ".join(links("发行商")), "director": ", ".join(links("导演")),
             "label": ", ".join(links("标籤")),
