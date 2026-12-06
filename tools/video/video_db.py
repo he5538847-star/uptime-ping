@@ -104,14 +104,14 @@ def _j(o):
     return json.dumps(o, ensure_ascii=False, separators=(",", ":"))
 
 
-def build(raw_items, path, built=None, now=None):
+def build(raw_items, path, built=None, now=None, *, consume=False):
     """raw crawler items -> SQLite file at `path`. Returns stats."""
     now = int(now or time.time())
     today = now // 86400
     keep = vi.hanime_stream
     vi.hanime_stream = lambda *a, **k: {}   # no in-site playback; never load the legacy JSON index here
     try:
-        return _build(raw_items, path, built, now, today)
+        return _build(raw_items, path, built, now, today, consume=consume)
     finally:
         vi.hanime_stream = keep
 
@@ -134,15 +134,16 @@ def _inferred_tags(rows):
     return sorted(labels)
 
 
-def _build(raw_items, path, built, now, today):
-    xs = vi.prepare(raw_items)
+def _build(raw_items, path, built, now, today, *, consume=False):
+    xs = vi.prepare(raw_items, copy_rows=not consume, search_fields=False)
     path = Path(path)
     path.unlink(missing_ok=True)
     con = sqlite3.connect(path)
-    con.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA page_size=4096;" + SCHEMA)
+    con.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA page_size=4096; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;" + SCHEMA)
     rngs = {w: hg.window_range(w, today) for w in WINDOWS}
     vrows, frows, mrows, arows = [], [], [], []
     for rid, x in enumerate(xs, 1):
+        vi._relevance_fields(x)
         card = vi._card(dict(x, _alt_rows=x.get("_alt_rows", [])))
         card.pop("playable", None)
         card["origin"] = origin(x["src"], x["id"])
@@ -177,7 +178,9 @@ def _build(raw_items, path, built, now, today):
                 keep = keep or v is not None or wv == "missing"
             if keep:
                 mrows.append(tuple(row))
-        if len(vrows) >= 5000:
+        for key in ("_hay", "_title", "_people", "_codes"):
+            x.pop(key, None)
+        if len(vrows) >= 500:
             _flush(con, vrows, frows, mrows, arows)
     _flush(con, vrows, frows, mrows, arows)
     con.executescript(INDEXES)
