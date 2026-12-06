@@ -89,7 +89,7 @@ def gh(method, body=None, path=None, raw_path=None):
     raise RuntimeError("PUT failed after retries")
 
 
-PART_BYTES = 30 << 20   # Contents API PUT fails (422) near ~50MB of gzip; 30MB parts stay well under it
+PART_BYTES = 8 << 20    # Bound base64 + HTTP JSON copies as well as Contents API payload size.
 
 
 def put_parts(gz, msg):
@@ -103,6 +103,8 @@ def put_parts(gz, msg):
         if osha:
             body["sha"] = osha
         parts.append({"name": name.rsplit("/", 1)[1], "sha": gh("PUT", body, path=name)["content"]["sha"]})
+        del body
+        _release_memory()
     man = json.dumps({"parts": parts, "bytes": len(gz), "built": int(time.time())}).encode()
     _, msha = gh("GET", path=DB_PATH + ".parts")
     body = {"message": msg, "content": base64.b64encode(man).decode()}
