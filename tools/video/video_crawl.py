@@ -819,6 +819,9 @@ def build_db(items, status=None):
 
 
 def main():
+    mode = os.environ.get("VIDEO_CRAWL_MODE", "")
+    if mode not in ("", "missav-details"):
+        raise ValueError("unknown VIDEO_CRAWL_MODE")
     data, sha = load()
     items, streams = data.get("items", {}), data.get("streams", {})
     log_memory("loaded")
@@ -835,16 +838,18 @@ def main():
         hanime_streams(items, streams, .25)
     else:
         streams = {}
-    crawl_lists(items, cursors)
+    if mode != "missav-details":
+        crawl_lists(items, cursors)
     log_memory("lists")
-    details(items, streams)
+    details({k: x for k, x in items.items() if x["src"] == "missav"} if mode == "missav-details" else items, streams)
     log_memory("details")
     if play:
         hanime_streams(items, streams, .8)
     else:
         streams = {}
-    javdb(items)
-    fanza(items)
+    if mode != "missav-details":
+        javdb(items)
+        fanza(items)
     for x in items.values():
         snap(x)
     # catalog items are walked once, so "unseen" no longer means gone; banned ones are dropped

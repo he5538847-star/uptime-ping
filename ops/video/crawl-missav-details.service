@@ -1,0 +1,16 @@
+[Unit]
+Description=MangaIndex MissAV missing-tag and description backfill
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/crawl/uptime-ping/ops/video/run-missav-details.sh
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=740M
+MemorySwapMax=0
+CPUQuota=100%
+# Includes waiting for the other heavy crawlers; the request budget starts afterwards.
+TimeoutStartSec=10h
+StandardOutput=append:/var/log/crawl-missav-details.log
+StandardError=append:/var/log/crawl-missav-details.log

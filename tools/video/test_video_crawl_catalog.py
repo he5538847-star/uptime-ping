@@ -98,6 +98,11 @@ class CatalogRecoveryTest(unittest.TestCase):
         with patch.object(reader,'missav_fetch',return_value='<title>MissAV Just a moment</title>cf-chl-test'):
             with self.assertRaises(reader.SourceError):reader.missav_search('', '', 'new', 99887)
 
+    def test_invalid_crawl_mode_does_not_load_or_publish(self):
+        with patch.dict(os.environ,{'VIDEO_CRAWL_MODE':'typo'}),patch.object(c,'load') as load:
+            with self.assertRaises(ValueError):c.main()
+            load.assert_not_called()
+
     def test_snapshot_reports_counts_and_unknown_success_honestly(self):
         status=c.crawl_status({'a':{'src':'missav','tags':['x']},'b':{'src':'missav'}},{'missav:new':{'p':2012,'done':True}})
         row=status['sources']['missav']

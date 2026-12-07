@@ -1,0 +1,12 @@
+[Unit]
+Description=Backfill up to 5000 MissAV details twice a day
+
+[Timer]
+OnCalendar=*-*-* 01:30:00 UTC
+OnCalendar=*-*-* 10:30:00 UTC
+Persistent=true
+RandomizedDelaySec=60
+Unit=crawl-missav-details.service
+
+[Install]
+WantedBy=timers.target
