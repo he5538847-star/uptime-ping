@@ -37,8 +37,9 @@ def open_cache(path):
 
 
 def store(con, provider, media_id, status, data=None, error=''):
+    checked = int((data or {}).get('_checked') or time.time())
     con.execute('INSERT OR REPLACE INTO external VALUES(?,?,?,?,?,?)',
-                (provider, media_id, status, json.dumps(data, ensure_ascii=False, separators=(',', ':')) if data is not None else None, int(time.time()), error))
+                (provider, media_id, status, json.dumps(data, ensure_ascii=False, separators=(',', ':')) if data is not None else None, checked, error))
     con.commit()
 
 
@@ -61,7 +62,12 @@ class LimitedClient:
                 continue
             if response.status_code == 429:
                 retry = response.headers.get('retry-after', '60')
-                self.sleep(max(1, float(retry) if retry.isdigit() else 60))
+                try: delay = float(retry)
+                except ValueError:
+                    from email.utils import parsedate_to_datetime
+                    try: delay = parsedate_to_datetime(retry).timestamp() - time.time()
+                    except (ValueError, TypeError): delay = 60
+                self.sleep(max(1, delay))
                 continue
             if response.status_code >= 500 and attempt < 4:
                 self.sleep(min(60, 2 ** attempt * 3))
@@ -75,7 +81,10 @@ class LimitedClient:
 
 def collect(rows, con, provider, client, limit=None):
     ids = sorted({int((x.get('rt') or {}).get(provider, {}).get('id')) for x in rows if (x.get('rt') or {}).get(provider, {}).get('id')})
-    cached = {r[0] for r in con.execute('SELECT id FROM external WHERE provider=? AND status IN (200,404)', (provider,))}
+    # Bangumi is fetched only when absent. AniList recommendations may refresh
+    # once daily; keep their original fetched timestamp when importing a cache.
+    cutoff = int(time.time()) - int(os.environ.get('MANGA_AL_CACHE_MAX_AGE', '86400')) if provider == 'al' else 0
+    cached = {r[0] for r in con.execute('SELECT id FROM external WHERE provider=? AND status IN (200,404) AND checked>=?', (provider, cutoff))}
     todo = [media_id for media_id in ids if media_id not in cached]
     if limit is not None:
         todo = todo[:limit]
@@ -87,7 +96,9 @@ def collect(rows, con, provider, client, limit=None):
                 r = api.request('GET', f'https://api.bgm.tv/v0/subjects/{media_id}')
                 if r.status_code == 200:
                     item = r.json()
-                    store(con, provider, media_id, 200, {k: item.get(k) for k in ('id', 'name', 'name_cn', 'tags', 'series', 'series_entry')})
+                    compact = {k: item.get(k) for k in ('name', 'name_cn', 'tags', 'series', 'series_entry')}
+                    compact['id'] = media_id
+                    store(con, provider, media_id, 200, compact)
                 else:
                     store(con, provider, media_id, r.status_code, error='HTTP ' + str(r.status_code))
                     if r.status_code in (401, 403):
@@ -114,16 +125,17 @@ def collect(rows, con, provider, client, limit=None):
 
 def export_cache(con, provider, path):
     with gzip.open(path, 'wt') as file:
-        file.write('{"version":1,"provider":' + json.dumps(provider) + ',"items":[')
+        file.write('{"version":2,"provider":' + json.dumps(provider) + ',"items":[')
         first = True
-        for media_id, data in con.execute('SELECT id,data FROM external WHERE provider=? AND status=200 ORDER BY id', (provider,)):
+        for media_id, data, checked in con.execute('SELECT id,data,checked FROM external WHERE provider=? AND status=200 ORDER BY id', (provider,)):
             if not first:
                 file.write(',')
             first = False
             item = json.loads(data)
             item['id'] = media_id
+            item['_checked'] = checked
             json.dump(item, file, ensure_ascii=False, separators=(',', ':'))
-        file.write(']}')
+        file.write('],"unavailable":' + json.dumps([r[0] for r in con.execute('SELECT id FROM external WHERE provider=? AND status=404 ORDER BY id', (provider,))]) + '}')
 
 
 def import_cache(con, path):
@@ -131,6 +143,8 @@ def import_cache(con, path):
         data = json.load(file)
     for item in data['items']:
         store(con, data['provider'], item['id'], 200, item)
+    for media_id in data.get('unavailable', []):
+        store(con, data['provider'], media_id, 404)
 
 
 def frequencies(con, rows, path):
@@ -142,6 +156,7 @@ def frequencies(con, rows, path):
                 counts[provider, int(media_id)] += 1
     words = {}
     for provider, media_id, raw in con.execute('SELECT provider,id,data FROM external WHERE status=200'):
+        if not counts[provider, media_id]: continue
         item = json.loads(raw)
         fields = [('genre', word, True, 0) for word in item.get('genres') or []] if provider == 'al' else []
         for tag in item.get('tags') or []:
