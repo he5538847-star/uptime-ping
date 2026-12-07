@@ -26,6 +26,24 @@ class StreamingUploadTest(unittest.TestCase):
                 with patch.object(crawl.httpx, 'put', side_effect=put):
                     crawl._put_json_stream('https://example.invalid', {}, body)
 
+    def test_state_file_base64_stream_and_content_length(self):
+        import tempfile
+        from pathlib import Path
+        raw=bytes(range(256))*9001
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/'state.gz';file.write_bytes(raw)
+            def put(url, *, headers, content, timeout):
+                chunks=list(content)
+                self.assertLessEqual(max(map(len,chunks)),1<<20)
+                wire=b''.join(chunks)
+                self.assertEqual(int(headers['Content-Length']),len(wire))
+                payload=json.loads(wire)
+                self.assertEqual(base64.b64decode(payload['content']),raw)
+                self.assertEqual(payload['message'],'状态')
+                return httpx.Response(200,json={'content':{'sha':'saved'}})
+            with patch.object(crawl.httpx,'put',side_effect=put):
+                for _ in range(2):crawl._put_json_stream('https://example.invalid',{}, {'message':'状态','content':file})
+
     def test_file_parts_are_bounded_and_manifest_switches_last(self):
         import tempfile
         from pathlib import Path

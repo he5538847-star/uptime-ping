@@ -58,20 +58,28 @@ def bump(k, n=1):
 
 
 def _put_json_stream(url, headers, body):
-    """Stream Contents API JSON without copying the whole base64 string."""
+    """Stream JSON, including base64 from disk, without materializing a full state."""
+    from pathlib import Path
     content = body["content"]
+    file = None if isinstance(content, str) else Path(content)
+    content_bytes = 4 * ((file.stat().st_size + 2) // 3) if file else len(content)
     metadata = {k: v for k, v in body.items() if k != "content"}
     prefix = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))[:-1]
-    prefix = (prefix + ("," if metadata else "") + '"content":"').encode()
-    # Contents API content is base64: its ASCII alphabet needs no JSON escaping.
+    prefix = (prefix + ("," if metadata else "") + '\"content\":\"').encode()
     def chunks():
         yield prefix
-        for offset in range(0, len(content), 1 << 20):
-            yield content[offset:offset + (1 << 20)].encode("ascii")
-        yield b'"}'
+        if file:
+            with file.open("rb") as source:
+                # Multiple of 3: padding appears only in the final base64 chunk.
+                while raw := source.read(3 * (1 << 18)):
+                    yield base64.b64encode(raw)
+        else:
+            for offset in range(0, len(content), 1 << 20):
+                yield content[offset:offset + (1 << 20)].encode("ascii")
+        yield b'\"}'
     return httpx.put(url, headers=headers | {
         "Content-Type": "application/json",
-        "Content-Length": str(len(prefix) + len(content) + 2),
+        "Content-Length": str(len(prefix) + content_bytes + 2),
     }, content=chunks(), timeout=300)
 
 
@@ -886,30 +894,26 @@ def main():
     textmatch.simplify.cache_clear()
     _release_memory()
     import tempfile
-    with tempfile.TemporaryFile() as packed:
-        with gzip.GzipFile(fileobj=packed, mode="wb") as writer:
+    from pathlib import Path
+    import shutil
+    with tempfile.TemporaryDirectory(prefix="video-state-") as state_work:
+        packed = Path(state_work) / "state.json.gz"
+        with gzip.open(packed, "wb") as writer:
             encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
             state = {"items": items, "streams": streams, "fanza_pat": FANZA_PAT, "cursors": cursors, "built": int(time.time())}
             for chunk in encoder.iterencode(state):
                 writer.write(chunk.encode())
-        packed.seek(0)
-        out = packed.read()
-    print("items", len(items), "streams", len(streams), json.dumps(stats, sort_keys=True), flush=True)
-    if os.environ.get("DATA_TOKEN"):
-        body = {"message": "video index", "content": base64.b64encode(out).decode()}
-        if sha:
-            body["sha"] = sha
-        gh("PUT", body)
-    else:
-        open(os.environ.get("OUT", "/tmp/video_index.json.gz"), "wb").write(out)
-    del out
-    if "body" in locals():
-        del body
+        print("items", len(items), "streams", len(streams), json.dumps(stats, sort_keys=True), flush=True)
+        if os.environ.get("DATA_TOKEN"):
+            body = {"message": "video index", "content": packed}
+            if sha:
+                body["sha"] = sha
+            gh("PUT", body)
+        else:
+            shutil.copyfile(packed, os.environ.get("OUT", "/tmp/video_index.json.gz"))
     _release_memory()
     status = crawl_status(items, cursors)
     log_memory("before_build")
-    from pathlib import Path
-    import shutil
     with tempfile.TemporaryDirectory(prefix="video-artifact-") as artifact_work:
         gz, st = build_db(items, status, output=Path(artifact_work) / "video.sqlite.gz")
         log_memory("compressed")
