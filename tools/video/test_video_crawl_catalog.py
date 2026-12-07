@@ -93,6 +93,11 @@ class CatalogRecoveryTest(unittest.TestCase):
                 self.assertEqual(sorted(cons[0].execute('SELECT * FROM '+table).fetchall()),sorted(cons[1].execute('SELECT * FROM '+table).fetchall()),table)
             for con in cons:con.close()
 
+    def test_challenge_is_not_an_empty_catalog_page(self):
+        import video_reader as reader
+        with patch.object(reader,'missav_fetch',return_value='<title>MissAV Just a moment</title>cf-chl-test'):
+            with self.assertRaises(reader.SourceError):reader.missav_search('', '', 'new', 99887)
+
     def test_snapshot_reports_counts_and_unknown_success_honestly(self):
         status=c.crawl_status({'a':{'src':'missav','tags':['x']},'b':{'src':'missav'}},{'missav:new':{'p':2012,'done':True}})
         row=status['sources']['missav']

@@ -273,8 +273,8 @@ def safe(fn, *a):
         _backoff.clear()
         return r
     except Exception as e:  # noqa: BLE001
-        _last_failure.value = {"at": int(time.time()), "kind": type(e).__name__}
-        m = re.match(r"([\w.-]+) (\d{3})$", str(e))
+        _last_failure.value = {"at": int(time.time()), "kind": type(e.__cause__ or e).__name__}
+        m = re.search(r"([\w.-]+) (\d{3})$", str(e))
         if m:
             _last_failure.value["http_status"] = int(m.group(2))
         bump("err:" + (f"{m.group(1)}:{m.group(2)}" if m else type(e).__name__))
