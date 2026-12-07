@@ -111,20 +111,44 @@ def gh(method, body=None, path=None, raw_path=None):
 PART_BYTES = 8 << 20    # Bound base64 + HTTP JSON copies as well as Contents API payload size.
 
 
+def artifact_size(artifact):
+    from pathlib import Path
+    return len(artifact) if isinstance(artifact, (bytes, bytearray)) else Path(artifact).stat().st_size
+
+
+def artifact_parts(artifact):
+    """Keep at most one compressed part in RAM; support old byte callers."""
+    if isinstance(artifact, (bytes, bytearray)):
+        for i in range(max(1, (len(artifact) + PART_BYTES - 1) // PART_BYTES)):
+            yield i, artifact[i * PART_BYTES:(i + 1) * PART_BYTES]
+    else:
+        from pathlib import Path
+        with Path(artifact).open("rb") as file:
+            i = 0
+            while True:
+                chunk = file.read(PART_BYTES)
+                if not chunk and i:
+                    break
+                yield i, chunk
+                if not chunk:
+                    break
+                i += 1
+
+
 def put_parts(gz, msg):
     """Upload the db as DB_PATH.p0, .p1 ... then DB_PATH.parts (the app downloads all parts once the manifest
     changes, so a half-finished upload is never read). Old extra parts are deleted afterwards."""
     parts = []
-    for i in range(0, max(1, (len(gz) + PART_BYTES - 1) // PART_BYTES)):
+    for i, chunk in artifact_parts(gz):
         name = f"{DB_PATH}.p{i}"
         _, osha = gh("GET", path=name)
-        body = {"message": f"{msg} part {i}", "content": base64.b64encode(gz[i * PART_BYTES:(i + 1) * PART_BYTES]).decode()}
+        body = {"message": f"{msg} part {i}", "content": base64.b64encode(chunk).decode()}
         if osha:
             body["sha"] = osha
         parts.append({"name": name.rsplit("/", 1)[1], "sha": gh("PUT", body, path=name)["content"]["sha"]})
         del body
         _release_memory()
-    man = json.dumps({"parts": parts, "bytes": len(gz), "built": int(time.time())}).encode()
+    man = json.dumps({"parts": parts, "bytes": artifact_size(gz), "built": int(time.time())}).encode()
     _, msha = gh("GET", path=DB_PATH + ".parts")
     body = {"message": msg, "content": base64.b64encode(man).decode()}
     if msha:
@@ -780,7 +804,7 @@ def log_memory(stage):
     print("memory_stage", json.dumps({"stage": stage, "rss_bytes": rss, "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}), flush=True)
 
 
-def build_db(items, status=None):
+def build_db(items, status=None, *, output=None):
     """prebuilt SQLite for the web app (video_db): the app never loads the crawler JSON."""
     import shutil
     import tempfile
@@ -812,10 +836,10 @@ def build_db(items, status=None):
         # base64 uploads, which otherwise overlap the entire catalog in RAM.
         items.clear()
         _release_memory()
-        compressed = db.with_suffix(".sqlite.gz")
+        compressed = Path(output) if output is not None else db.with_suffix(".sqlite.gz")
         with db.open("rb") as src, gzip.open(compressed, "wb", compresslevel=6) as dest:
             shutil.copyfileobj(src, dest, length=1 << 20)
-        return compressed.read_bytes(), stats
+        return (compressed if output is not None else compressed.read_bytes()), stats
 
 
 def main():
@@ -884,13 +908,17 @@ def main():
     _release_memory()
     status = crawl_status(items, cursors)
     log_memory("before_build")
-    gz, st = build_db(items, status)
-    log_memory("compressed")
-    print("db", json.dumps(st), "gz_bytes", len(gz), flush=True)
-    if os.environ.get("DATA_TOKEN"):
-        put_parts(gz, f"video db {st['items']}")
-    else:
-        open(os.environ.get("DB_OUT", "/tmp/video.sqlite.gz"), "wb").write(gz)
+    from pathlib import Path
+    import shutil
+    with tempfile.TemporaryDirectory(prefix="video-artifact-") as artifact_work:
+        gz, st = build_db(items, status, output=Path(artifact_work) / "video.sqlite.gz")
+        log_memory("compressed")
+        print("db", json.dumps(st), "gz_bytes", artifact_size(gz), flush=True)
+        if os.environ.get("DATA_TOKEN"):
+            put_parts(gz, f"video db {st['items']}")
+        else:
+            shutil.copyfile(gz, os.environ.get("DB_OUT", "/tmp/video.sqlite.gz"))
+
 
 
 if __name__ == "__main__":
