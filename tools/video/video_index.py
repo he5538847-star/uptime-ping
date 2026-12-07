@@ -333,10 +333,10 @@ def title_key(x):
     return k if len(k) >= 8 else ""
 
 
-def prepare(raw_items):
+def prepare(raw_items, *, copy_rows=True, search_fields=True):
     rows = []
     for uid, x in raw_items.items():
-        x = dict(x)
+        x = dict(x) if copy_rows else x
         x["uid"] = uid
         x.setdefault("src", uid.split(":", 1)[0])
         x.setdefault("id", uid.split(":", 1)[1])
@@ -381,8 +381,9 @@ def prepare(raw_items):
         elif tk:
             by_title.setdefault(tk, x)
         out.append(x)
-    for x in out:
-        _relevance_fields(x)
+    if search_fields:
+        for x in out:
+            _relevance_fields(x)
     tot = {}
     for x in out:
         x["alts"] = [{"src": a["src"], "id": a["id"]} for a in x.get("_alt_rows", [])]

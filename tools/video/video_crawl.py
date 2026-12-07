@@ -89,7 +89,7 @@ def gh(method, body=None, path=None, raw_path=None):
     raise RuntimeError("PUT failed after retries")
 
 
-PART_BYTES = 30 << 20   # Contents API PUT fails (422) near ~50MB of gzip; 30MB parts stay well under it
+PART_BYTES = 8 << 20    # Bound base64 + HTTP JSON copies as well as Contents API payload size.
 
 
 def put_parts(gz, msg):
@@ -103,6 +103,8 @@ def put_parts(gz, msg):
         if osha:
             body["sha"] = osha
         parts.append({"name": name.rsplit("/", 1)[1], "sha": gh("PUT", body, path=name)["content"]["sha"]})
+        del body
+        _release_memory()
     man = json.dumps({"parts": parts, "bytes": len(gz), "built": int(time.time())}).encode()
     _, msha = gh("GET", path=DB_PATH + ".parts")
     body = {"message": msg, "content": base64.b64encode(man).decode()}
@@ -119,16 +121,44 @@ def put_parts(gz, msg):
                       json={"message": "drop old db part", "sha": osha})
 
 
+def _load_state(file):
+    import ijson
+    # Match json.loads' shared field-name storage: ijson otherwise allocates
+    # every key again for every catalog row (hundreds of MiB at this scale).
+    keys = {}
+    class SharedKeys(dict):
+        __slots__ = ()
+        def __setitem__(self, key, value):
+            key = keys.setdefault(key, key) if len(keys) < 1024 else keys.get(key, key)
+            super().__setitem__(key, value)
+    with gzip.GzipFile(fileobj=file, mode="rb") as unpacked:
+        return next(ijson.items(unpacked, "", use_float=True, map_type=SharedKeys))
+
+
 def load():
     if not os.environ.get("DATA_TOKEN"):
-        seed = os.environ.get("SEED")  # local testing
-        return (json.loads(gzip.decompress(open(seed, "rb").read())) if seed else {"items": {}, "streams": {}}), None
-    raw, sha = gh("GET")
-    if raw and raw[:2] == b"\x1f\x8b":
-        return json.loads(gzip.decompress(raw)), sha
-    raw, _ = gh("GET", raw_path=LEGACY)
-    if raw and raw[:2] == b"\x1f\x8b":
-        return json.loads(gzip.decompress(raw)), sha
+        seed = os.environ.get("SEED")
+        if not seed:
+            return {"items": {}, "streams": {}}, None
+        with open(seed, "rb") as file:
+            return _load_state(file), None
+    import tempfile
+    headers = {"Authorization": "Bearer " + os.environ["DATA_TOKEN"], "Accept": "application/vnd.github.raw"}
+    root = f"https://api.github.com/repos/{REPO}/contents/"
+    with httpx.Client(headers=headers, timeout=120, follow_redirects=True) as client:
+        metadata = client.get(root + PATH, headers={"Accept": "application/vnd.github+json"})
+        sha = metadata.json().get("sha") if metadata.status_code == 200 else None
+        for path in (PATH, LEGACY):
+            with client.stream("GET", root + path) as response, tempfile.TemporaryFile() as file:
+                if response.status_code != 200:
+                    continue
+                for chunk in response.iter_bytes(1 << 20):
+                    file.write(chunk)
+                file.seek(0)
+                if file.read(2) != b"\x1f\x8b":
+                    continue
+                file.seek(0)
+                return _load_state(file), sha
     return {"items": {}, "streams": {}}, sha
 
 
@@ -376,7 +406,7 @@ def details(items, streams):
             by.setdefault(x["src"], []).append(x)
 
     def work(src, todo):
-        todo.sort(key=lambda x: (bool(x.get("dt")), bool(x.get("description_checked")) and (src != "missav" or bool(x.get("localized_detail_checked"))),
+        todo.sort(key=lambda x: (bool(x.get("desc")), bool(x.get("dt")), bool(x.get("description_checked")) and (src != "missav" or bool(x.get("localized_detail_checked"))),
                                  x.get("detail_retry", 0), -(x.get("views") or 0)))
         fails = 0
         for x in todo[:cap]:
@@ -578,6 +608,17 @@ def fanza(items):
 DB_PATH = "handoff/video/video.sqlite.gz"
 
 
+def _release_memory():
+    import gc
+    gc.collect()
+    # Linux/glibc retains free buffers from HTTP JSON/base64 serialization.
+    # Return those pages before the next large phase where supported.
+    import ctypes
+    trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+    if trim is not None:
+        trim(0)
+
+
 def build_db(items):
     """prebuilt SQLite for the web app (video_db): the app never loads the crawler JSON."""
     import shutil
@@ -587,7 +628,11 @@ def build_db(items):
 
     with tempfile.TemporaryDirectory() as work:
         db = Path(work) / "video.sqlite"
-        stats = video_db.build(items, db)
+        stats = video_db.build(items, db, consume=True)
+        # The state has already been saved; release it before compression and
+        # base64 uploads, which otherwise overlap the entire catalog in RAM.
+        items.clear()
+        _release_memory()
         compressed = db.with_suffix(".sqlite.gz")
         with db.open("rb") as src, gzip.open(compressed, "wb", compresslevel=6) as dest:
             shutil.copyfileobj(src, dest, length=1 << 20)
@@ -623,8 +668,15 @@ def main():
     # catalog items are walked once, so "unseen" no longer means gone; banned ones are dropped
     for k in [k for k, x in items.items() if x.get("banned")]:
         items.pop(k)
-    out = gzip.compress(json.dumps({"items": items, "streams": streams, "fanza_pat": FANZA_PAT, "cursors": cursors, "built": int(time.time())},
-                                   ensure_ascii=False, separators=(",", ":")).encode())
+    import tempfile
+    with tempfile.TemporaryFile() as packed:
+        with gzip.GzipFile(fileobj=packed, mode="wb") as writer:
+            encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+            state = {"items": items, "streams": streams, "fanza_pat": FANZA_PAT, "cursors": cursors, "built": int(time.time())}
+            for chunk in encoder.iterencode(state):
+                writer.write(chunk.encode())
+        packed.seek(0)
+        out = packed.read()
     print("items", len(items), "streams", len(streams), json.dumps(stats, sort_keys=True), flush=True)
     if os.environ.get("DATA_TOKEN"):
         body = {"message": "video index", "content": base64.b64encode(out).decode()}
@@ -634,6 +686,9 @@ def main():
     else:
         open(os.environ.get("OUT", "/tmp/video_index.json.gz"), "wb").write(out)
     del out
+    if "body" in locals():
+        del body
+    _release_memory()
     gz, st = build_db(items)
     print("db", json.dumps(st), "gz_bytes", len(gz), flush=True)
     if os.environ.get("DATA_TOKEN"):

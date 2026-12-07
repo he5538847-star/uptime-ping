@@ -104,14 +104,14 @@ def _j(o):
     return json.dumps(o, ensure_ascii=False, separators=(",", ":"))
 
 
-def build(raw_items, path, built=None, now=None):
+def build(raw_items, path, built=None, now=None, *, consume=False):
     """raw crawler items -> SQLite file at `path`. Returns stats."""
     now = int(now or time.time())
     today = now // 86400
     keep = vi.hanime_stream
     vi.hanime_stream = lambda *a, **k: {}   # no in-site playback; never load the legacy JSON index here
     try:
-        return _build(raw_items, path, built, now, today)
+        return _build(raw_items, path, built, now, today, consume=consume)
     finally:
         vi.hanime_stream = keep
 
@@ -134,15 +134,19 @@ def _inferred_tags(rows):
     return sorted(labels)
 
 
-def _build(raw_items, path, built, now, today):
-    xs = vi.prepare(raw_items)
+def _build(raw_items, path, built, now, today, *, consume=False):
+    xs = vi.prepare(raw_items, copy_rows=not consume, search_fields=False)
+    history_ready = any(len(x.get("h") or []) > 1 for x in xs)
+    if consume:
+        raw_items.clear()
     path = Path(path)
     path.unlink(missing_ok=True)
     con = sqlite3.connect(path)
-    con.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA page_size=4096;" + SCHEMA)
+    con.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA page_size=4096; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;" + SCHEMA)
     rngs = {w: hg.window_range(w, today) for w in WINDOWS}
     vrows, frows, mrows, arows = [], [], [], []
     for rid, x in enumerate(xs, 1):
+        vi._relevance_fields(x)
         card = vi._card(dict(x, _alt_rows=x.get("_alt_rows", [])))
         card.pop("playable", None)
         card["origin"] = origin(x["src"], x["id"])
@@ -177,13 +181,17 @@ def _build(raw_items, path, built, now, today):
                 keep = keep or v is not None or wv == "missing"
             if keep:
                 mrows.append(tuple(row))
-        if len(vrows) >= 5000:
+        for key in ("_hay", "_title", "_people", "_codes"):
+            x.pop(key, None)
+        if len(vrows) >= 500:
             _flush(con, vrows, frows, mrows, arows)
+        if consume:
+            xs[rid - 1] = None
     _flush(con, vrows, frows, mrows, arows)
     con.executescript(INDEXES)
     con.execute("INSERT INTO video_fts(video_fts) VALUES('optimize')")
     meta = {"built": built or now, "today": today, "bias": vi._BIAS, "xt": vi._XT, "count": len(xs),
-            "description_fts": True, "video_lookup": True, "inferred_tags": True, "history_ready": any(len(x.get("h") or []) > 1 for x in xs)}
+            "description_fts": True, "video_lookup": True, "inferred_tags": True, "history_ready": history_ready}
     con.executemany("INSERT INTO meta VALUES(?,?)", [(k, _j(v)) for k, v in meta.items()])
     con.commit()
     con.execute("ANALYZE")
