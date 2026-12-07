@@ -56,6 +56,24 @@ def bump(k, n=1):
     stats[k] = stats.get(k, 0) + n
 
 
+def _put_json_stream(url, headers, body):
+    """Stream Contents API JSON without copying the whole base64 string."""
+    content = body["content"]
+    metadata = {k: v for k, v in body.items() if k != "content"}
+    prefix = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))[:-1]
+    prefix = (prefix + ("," if metadata else "") + '"content":"').encode()
+    # Contents API content is base64: its ASCII alphabet needs no JSON escaping.
+    def chunks():
+        yield prefix
+        for offset in range(0, len(content), 1 << 20):
+            yield content[offset:offset + (1 << 20)].encode("ascii")
+        yield b'"}'
+    return httpx.put(url, headers=headers | {
+        "Content-Type": "application/json",
+        "Content-Length": str(len(prefix) + len(content) + 2),
+    }, content=chunks(), timeout=300)
+
+
 def gh(method, body=None, path=None, raw_path=None):
     tok = os.environ["DATA_TOKEN"]
     h = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"}
@@ -72,7 +90,7 @@ def gh(method, body=None, path=None, raw_path=None):
     # after an hour of crawling. Retry with a fresh sha and backoff.
     for attempt in range(6):
         try:
-            r = httpx.put(url, headers=h, json=body, timeout=300)
+            r = _put_json_stream(url, h, body)
         except httpx.HTTPError:
             r = None
         if r is not None and r.status_code < 300:
@@ -668,6 +686,12 @@ def main():
     # catalog items are walked once, so "unseen" no longer means gone; banned ones are dropped
     for k in [k for k, x in items.items() if x.get("banned")]:
         items.pop(k)
+    # Parsed list/detail caches are no longer used after crawling. Release
+    # them before state serialization, rather than carrying them into uploads.
+    vr._cache.clear()
+    import textmatch
+    textmatch.simplify.cache_clear()
+    _release_memory()
     import tempfile
     with tempfile.TemporaryFile() as packed:
         with gzip.GzipFile(fileobj=packed, mode="wb") as writer:
