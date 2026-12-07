@@ -103,8 +103,20 @@ class CatalogRecoveryTest(unittest.TestCase):
             with self.assertRaises(ValueError):c.main()
             load.assert_not_called()
 
+    def test_detail_errors_reach_status_without_sensitive_messages(self):
+        rows={'a':{'src':'missav','id':'a','title':'ABC-001'}}
+        with patch.dict(c.source_observations,{},clear=True),patch.object(c,'_raw_detail',side_effect=httpx.ReadTimeout('https://secret.example/?token=private')),patch.object(c,'over',return_value=False):
+            c.details(rows,{})
+            status=c.crawl_status(rows,{})
+        error=status['sources']['missav']['last_error']
+        self.assertEqual(error['kind'],'ReadTimeout')
+        self.assertEqual(error['stage'],'detail')
+        self.assertNotIn('private',str(status))
+        self.assertNotIn('secret.example',str(status))
+
     def test_snapshot_reports_counts_and_unknown_success_honestly(self):
-        status=c.crawl_status({'a':{'src':'missav','tags':['x']},'b':{'src':'missav'}},{'missav:new':{'p':2012,'done':True}})
+        with patch.dict(c.source_observations,{},clear=True):
+            status=c.crawl_status({'a':{'src':'missav','tags':['x']},'b':{'src':'missav'}},{'missav:new':{'p':2012,'done':True}})
         row=status['sources']['missav']
         self.assertEqual(row['tagged_ratio'],.5);self.assertIsNone(row['last_success'])
 

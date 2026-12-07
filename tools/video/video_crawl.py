@@ -41,6 +41,7 @@ BUDGET = float(os.environ.get("BUDGET_MIN", "55")) * 60 - float(os.environ.get("
 TODAY = int(time.time() // 86400)
 CODE = re.compile(r"\b([A-Z]{2,6})-?(\d{2,5})\b")
 stats = {}
+source_observations = {}
 _last_failure = threading.local()
 
 
@@ -300,6 +301,7 @@ _backoff = {}
 
 
 def safe(fn, *a):
+    _last_failure.value = None
     try:
         r = fn(*a)
         _backoff.clear()
@@ -447,7 +449,7 @@ def crawl_lists(items, cursors):
             if r is not None:
                 cursor["last_success"] = int(time.time())
                 return r
-            cursor["last_error"] = getattr(_last_failure, "value", {"at": int(time.time()), "kind": "request_failed"})
+            cursor["last_error"] = (getattr(_last_failure, "value", None) or {"at": int(time.time()), "kind": "request_failed"})
             if attempt < 2:
                 time.sleep(2 ** attempt * 2)
         return None
@@ -588,6 +590,8 @@ def details(items, streams):
                 vr._cache.pop("hd:" + x["id"], None)
             d = safe(_raw_detail, src, x["id"])
             if d is None or (not d.get("title") and not d.get("banned")):
+                error = getattr(_last_failure, "value", None) or {"at": int(time.time()), "kind": "empty_detail"}
+                source_observations.setdefault(src, {})["last_error"] = dict(error, stage="detail")
                 attempts = x["detail_attempts"] = min(5, x.get("detail_attempts", 0) + 1)
                 x["detail_retry"] = TODAY + min(14, 2 ** (attempts - 1))
                 fails += 1
@@ -595,6 +599,7 @@ def details(items, streams):
             fails = 0
             x.pop("detail_attempts", None)
             x.pop("detail_retry", None)
+            source_observations.setdefault(src, {})["last_detail_success"] = int(time.time())
             x["tag_checked"] = TODAY
             x["description_checked"] = True
             if src == "missav":
@@ -799,9 +804,11 @@ def crawl_status(items, cursors):
     for src, row in sources.items():
         row["tagged_ratio"] = row["tagged"] / row["raw_count"] if row["raw_count"] else 0
         row["cursors"] = {k: v.copy() for k, v in cursors.items() if k.split(":", 1)[0] == src}
-        row["last_success"] = max((c.get("last_success", 0) for c in row["cursors"].values()), default=0) or None
+        detail = source_observations.get(src, {})
+        row["last_detail_success"] = detail.get("last_detail_success")
+        row["last_success"] = max([c.get("last_success", 0) for c in row["cursors"].values()] + [detail.get("last_detail_success", 0)]) or None
         row["last_new_item"] = max((c.get("last_new_item", 0) for c in row["cursors"].values()), default=0) or None
-        row["last_error"] = max((c["last_error"] for c in row["cursors"].values() if c.get("last_error")), key=lambda x: x["at"], default=None)
+        row["last_error"] = max([c["last_error"] for c in row["cursors"].values() if c.get("last_error")] + ([detail["last_error"]] if detail.get("last_error") else []), key=lambda x: x["at"], default=None)
     return {"snapshot_at": int(time.time()), "sources": sources, "raw_total": len(items),
             "limits": {"total": MAX_ITEMS, "missav": SRC_CAP["missav"], "detail_per_source": int(os.environ.get("DETAIL_CAP", "5000"))}}
 
@@ -857,6 +864,8 @@ def main():
     data, sha = load()
     items, streams = data.get("items", {}), data.get("streams", {})
     log_memory("loaded")
+    source_observations.clear()
+    source_observations.update(data.get("source_diagnostics") or {})
     FANZA_PAT.update(data.get("fanza_pat") or {})
     cursors = data.get("cursors") or {}
     # a list marked finished is re-checked every 3 days from where it stopped (sites keep growing; a single bad
@@ -900,7 +909,7 @@ def main():
         packed = Path(state_work) / "state.json.gz"
         with gzip.open(packed, "wb") as writer:
             encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
-            state = {"items": items, "streams": streams, "fanza_pat": FANZA_PAT, "cursors": cursors, "built": int(time.time())}
+            state = {"items": items, "streams": streams, "fanza_pat": FANZA_PAT, "cursors": cursors, "source_diagnostics": source_observations, "built": int(time.time())}
             for chunk in encoder.iterencode(state):
                 writer.write(chunk.encode())
         print("items", len(items), "streams", len(streams), json.dumps(stats, sort_keys=True), flush=True)
