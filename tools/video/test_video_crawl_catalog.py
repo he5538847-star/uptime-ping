@@ -82,6 +82,17 @@ class CatalogRecoveryTest(unittest.TestCase):
         self.assertEqual(result['items'],expected)
         self.assertEqual(rows,{})
 
+    def test_consuming_build_is_sql_equivalent_to_regular_build(self):
+        import video_db as db, tempfile, pathlib, sqlite3, copy
+        rows={'missav:abc-001':{'src':'missav','id':'abc-001','title':'ABC-001','code':'ABC-001','tags':['制服'],'views':100,'h':[[20790,90,0],[20794,100,0]]},'kanav:1':{'src':'kanav','id':'1','title':'ABC-001','code':'ABC-001','tags':['丝袜'],'views':50,'chan':['kanav-1']},'cg51:bad':{'src':'cg51','id':'bad','title':'ordinary','tags':['吃瓜']},'hanime:2':{'src':'hanime','id':'2','title':'an independent long title','views':1000,'like_pct':95,'genre':'裏番','cat':'动漫'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            paths=[pathlib.Path(tmp)/'normal.sqlite',pathlib.Path(tmp)/'consumed.sqlite']
+            for consume,path in zip((False,True),paths):db.build(copy.deepcopy(rows),path,now=1796648836,consume=consume)
+            cons=[sqlite3.connect(p) for p in paths]
+            for table in ('v','f','m','alias','meta','inferred_tag'):
+                self.assertEqual(sorted(cons[0].execute('SELECT * FROM '+table).fetchall()),sorted(cons[1].execute('SELECT * FROM '+table).fetchall()),table)
+            for con in cons:con.close()
+
     def test_snapshot_reports_counts_and_unknown_success_honestly(self):
         status=c.crawl_status({'a':{'src':'missav','tags':['x']},'b':{'src':'missav'}},{'missav:new':{'p':2012,'done':True}})
         row=status['sources']['missav']

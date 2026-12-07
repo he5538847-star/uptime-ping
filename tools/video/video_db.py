@@ -200,7 +200,7 @@ def _build(raw_items, path, built, now, today, *, consume=False):
         trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
         if trim is not None:
             trim(0)
-    xs = vi.prepare(raw_items, copy_rows=not consume, search_fields=False)
+    xs = vi.prepare(raw_items, copy_rows=not consume, search_fields=False, compact=consume)
     history_ready = any(len(x.get("h") or []) > 1 for x in xs)
     if consume:
         raw_items.clear()
@@ -211,6 +211,8 @@ def _build(raw_items, path, built, now, today, *, consume=False):
     rngs = {w: hg.window_range(w, today) for w in WINDOWS}
     vrows, frows, mrows, arows = [], [], [], []
     for rid, x in enumerate(xs, 1):
+        if consume:
+            vi.finish_row(x)
         vi._relevance_fields(x)
         card = vi._card(dict(x, _alt_rows=x.get("_alt_rows", [])))
         card.pop("playable", None)
