@@ -151,8 +151,6 @@ def _load_state(file):
             if len(values) < 65536:
                 return values.setdefault(value, value)
             return values.get(value, value)
-        if isinstance(value, list):
-            return [compact(v) for v in value]
         return value
     class SharedKeys(dict):
         __slots__ = ()
