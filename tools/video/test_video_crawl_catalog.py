@@ -66,9 +66,9 @@ class CatalogRecoveryTest(unittest.TestCase):
 
     def test_streamed_loader_preserves_lists_and_filter_inputs(self):
         import io,gzip,json,video_index as vi
-        original={'items':{'cg51:1':{'src':'cg51','id':'1','title':'ordinary','tags':['吃瓜'],'actresses':['name'],'chan':['cg51-gcjq']},'missav:abc-001':{'src':'missav','id':'abc-001','title':'ABC-001','tags':['制服'],'actresses':['A','B'],'chan':['missav']}}}
+        original={'items':{'cg51:1':{'src':'cg51','id':'1','title':'ordinary','tags':['吃瓜'],'actresses':['name'],'chan':['cg51-gcjq']},'missav:abc-001':{'src':'missav','id':'abc-001','title':'ABC-001','tags':['制服'],'actresses':['A','B'],'chan':['missav'],'h':[[20000,42,5],[20001,45,5]]}}}
         loaded=c._load_state(io.BytesIO(gzip.compress(json.dumps(original).encode())))
-        self.assertEqual(loaded,original)
+        self.assertEqual(json.loads(json.dumps(loaded)),original)
         self.assertFalse(vi.allowed(loaded['items']['cg51:1']))
         self.assertEqual(loaded['items']['missav:abc-001']['tags'],['制服'])
 

@@ -158,7 +158,27 @@ def _load_state(file):
             key = keys.setdefault(key, key) if len(keys) < 1024 else keys.get(key, key)
             super().__setitem__(key, compact(value) if key in shared_fields else value)
     with gzip.GzipFile(fileobj=file, mode="rb") as unpacked:
-        return next(ijson.items(unpacked, "", use_float=True, map_type=SharedKeys))
+        data = next(ijson.items(unpacked, "", use_float=True, map_type=SharedKeys))
+    # ijson attaches arrays before filling them. Share their immutable strings
+    # only AFTER parsing is complete, retaining the actual list and all values.
+    history_ints = {}
+    def small_int(value):
+        if isinstance(value, int):
+            if len(history_ints) < 65536:
+                return history_ints.setdefault(value, value)
+            return history_ints.get(value, value)
+        return value
+    for row in data.get("items", {}).values():
+        for history in ("h", "jh", "fh"):
+            if isinstance(row.get(history), list):
+                row[history] = [tuple(small_int(v) for v in point) for point in row[history]]
+        for field in ("tags", "actresses", "chan"):
+            array = row.get(field)
+            if isinstance(array, list):
+                for i, value in enumerate(array):
+                    array[i] = compact(value)
+    values.clear()
+    return data
 
 
 def load():
