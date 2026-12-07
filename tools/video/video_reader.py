@@ -307,9 +307,15 @@ def missav_search(q="", genre="", sort="", page=1):
     else:
         path = "/cn/new" if sort in ("", "new") else "/cn/release"
     path += ("?" + urlencode(params)) if params else ""
-    items = cached("m:" + path, 600, lambda: missav_list_parse(missav_fetch(path)))
-    items = [i for i in items if not TITLE_BANNED.search(i["title"])]
-    return {"items": items, "has_more": len(items) >= 12}
+    def parse():
+        html = missav_fetch(path)
+        items = missav_list_parse(html)
+        if 'class="thumbnail group"' in html and not items:
+            raise SourceError("missav list parse failed")
+        return items
+    raw = cached("m:" + path, 600, parse)
+    items = [i for i in raw if not TITLE_BANNED.search(i["title"])]
+    return {"items": items, "raw_count": len(raw), "has_more": len(raw) >= 12}
 
 
 def unpack_packer(src):
