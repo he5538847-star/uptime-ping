@@ -559,7 +559,16 @@ def build_app_db(idx, snap):
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "httpx"], check=False, capture_output=True)
     subprocess.run([sys.executable, "manga_main_reader.py", "build", "index.json.gz", "snapshots.json.gz",
                     "manga_main.sqlite"], cwd=d, check=True)
-    raw = gzip.compress(open(os.path.join(d, "manga_main.sqlite"), "rb").read(), 9, mtime=0)
+    from manga_main_enrichment import prepare
+    print("manga enrichment", json.dumps(prepare(os.path.join(d, "manga_main.sqlite"), data_loader=load)), flush=True)
+    # Similarity rows can make the uncompressed database much larger. Stream
+    # compression instead of retaining that entire SQLite file in RAM.
+    import shutil
+    packed = os.path.join(d, "manga_main.sqlite.gz")
+    with open(os.path.join(d, "manga_main.sqlite"), "rb") as source, open(packed, "wb") as destination:
+        with gzip.GzipFile(fileobj=destination, mode="wb", compresslevel=9, mtime=0) as writer:
+            shutil.copyfileobj(source, writer, 1 << 20)
+    raw = open(packed, "rb").read()
     body = {"message": "manga_main: prebuilt SQLite", "content": base64.b64encode(raw).decode()}
     sha = (gh("GET", "manga_main.sqlite.gz") or {}).get("sha")
     if sha:
