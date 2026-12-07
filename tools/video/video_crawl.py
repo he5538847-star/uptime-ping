@@ -422,6 +422,8 @@ def crawl_lists(items, cursors):
                 if ext:
                     ext(x, p, rank)
             bump(key.split(":")[0], len(got))
+            if new:
+                c["last_new_item"] = int(time.time())
         return got, new
 
     def run(host, pgs):
@@ -748,6 +750,7 @@ def crawl_status(items, cursors):
         row["tagged_ratio"] = row["tagged"] / row["raw_count"] if row["raw_count"] else 0
         row["cursors"] = {k: v.copy() for k, v in cursors.items() if k.split(":", 1)[0] == src}
         row["last_success"] = max((c.get("last_success", 0) for c in row["cursors"].values()), default=0) or None
+        row["last_new_item"] = max((c.get("last_new_item", 0) for c in row["cursors"].values()), default=0) or None
         row["last_error"] = max((c["last_error"] for c in row["cursors"].values() if c.get("last_error")), key=lambda x: x["at"], default=None)
     return {"snapshot_at": int(time.time()), "sources": sources, "raw_total": len(items),
             "limits": {"total": MAX_ITEMS, "missav": SRC_CAP["missav"], "detail_per_source": int(os.environ.get("DETAIL_CAP", "5000"))}}
