@@ -25,7 +25,7 @@ import threading
 import time
 from urllib.parse import quote, urlencode
 
-os.environ.setdefault("VIDEO_MIN_GAP", "2")
+os.environ.setdefault("VIDEO_MIN_GAP", "1.05")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import httpx  # noqa: E402
@@ -41,6 +41,7 @@ BUDGET = float(os.environ.get("BUDGET_MIN", "55")) * 60 - float(os.environ.get("
 TODAY = int(time.time() // 86400)
 CODE = re.compile(r"\b([A-Z]{2,6})-?(\d{2,5})\b")
 stats = {}
+_last_failure = threading.local()
 
 
 def left():
@@ -143,12 +144,21 @@ def _load_state(file):
     import ijson
     # Match json.loads' shared field-name storage: ijson otherwise allocates
     # every key again for every catalog row (hundreds of MiB at this scale).
-    keys = {}
+    keys, values = {}, {}
+    shared_fields = {"src", "tags", "actresses", "maker", "director", "label", "cat", "chan", "date"}
+    def compact(value):
+        if isinstance(value, str) and len(value) <= 96:
+            if len(values) < 65536:
+                return values.setdefault(value, value)
+            return values.get(value, value)
+        if isinstance(value, list):
+            return [compact(v) for v in value]
+        return value
     class SharedKeys(dict):
         __slots__ = ()
         def __setitem__(self, key, value):
             key = keys.setdefault(key, key) if len(keys) < 1024 else keys.get(key, key)
-            super().__setitem__(key, value)
+            super().__setitem__(key, compact(value) if key in shared_fields else value)
     with gzip.GzipFile(fileobj=file, mode="rb") as unpacked:
         return next(ijson.items(unpacked, "", use_float=True, map_type=SharedKeys))
 
@@ -245,13 +255,34 @@ def safe(fn, *a):
         _backoff.clear()
         return r
     except Exception as e:  # noqa: BLE001
+        _last_failure.value = {"at": int(time.time()), "kind": type(e).__name__}
         m = re.match(r"([\w.-]+) (\d{3})$", str(e))
+        if m:
+            _last_failure.value["http_status"] = int(m.group(2))
         bump("err:" + (f"{m.group(1)}:{m.group(2)}" if m else type(e).__name__))
         if m and m.group(2) in ("403", "429"):          # the site is pushing back: wait 30s, 60s, 120s... (max 5 min)
             n = _backoff[m.group(1)] = _backoff.get(m.group(1), 0) + 1
             bump("backoff:" + m.group(1))
             time.sleep(min(300, 30 * 2 ** (n - 1)))
         return None
+
+
+class CatalogPage(list):
+    def __init__(self, result):
+        super().__init__(result.get("items") or [])
+        self.raw_count = result.get("raw_count", len(self))
+
+
+def missav_page(sort, page, genre=""):
+    return CatalogPage(vr.missav_search("", genre, sort, page) or {})
+
+
+def missav_genres():
+    """Discover real site partitions; preserve the existing genre exclusion rules."""
+    from urllib.parse import unquote
+    html = vr.missav_fetch("/cn/genres")
+    words = set(unquote(x) for x in re.findall(r'/cn/genres/([^"?<>]+)', html))
+    return sorted(w for w in words if w not in vr.MISSAV_BANNED_GENRES)
 
 
 def _pagers():
@@ -273,7 +304,12 @@ def _pagers():
                         x.setdefault("rk", {})[sort] = (p - 1) * 12 + r + 1
                         x.setdefault("rkd", {})[sort] = TODAY
                 out.append((f"missav:{sort}", "missav", sort == "new",
-                            lambda p, sort=sort: (vr.missav_search("", "", sort, p) or {}).get("items") or [], ch, ext))
+                            lambda p, sort=sort: missav_page(sort, p), ch, ext))
+            # The global list returns repeated, nonempty pages at its deep end.
+            # Genre partitions reach older works without bypassing content filters.
+            for genre in safe(missav_genres) or []:
+                out.append(("missav:genre:" + genre, "missav", True,
+                            lambda p, g=genre: missav_page("new", p, g), ch, None))
         elif src == "pinse":
             for sort in ("new", "views", "like", ""):
                 out.append((f"pinse:{sort}", "pinse", sort == "new",
@@ -299,6 +335,45 @@ SRC_CAP.update(json.loads(os.environ.get("VIDEO_SRC_CAP", "{}")))
 SRC_CAP_DEFAULT = 10000
 
 
+class CatalogBudget:
+    """Count the same eligible identities as prepare(), without retaining full rows.
+
+    VIDEO_MAX_ITEMS remains a limit on distinct published works, not source aliases.
+    A separate raw-row ceiling is the sum of the unchanged per-source caps.
+    """
+    priority = {"missav": 0, "kanav": 1, "xsj": 2, "mrds": 3, "cg51": 4, "pinse": 5, "hanime": 6}
+
+    def __init__(self, items):
+        import video_index as vi
+        self.vi, self.codes, self.titles, self.count = vi, set(), {}, 0
+        for x in sorted(items.values(), key=lambda x: self.priority.get(x["src"], 9)):
+            self.add(x)
+
+    def add(self, x):
+        vi = self.vi
+        if not vi.allowed(x):
+            return
+        code = vi.code_of(x.get("code"))
+        if not code and (x["src"] in ("missav", "xsj") or x["src"] == "kanav" and any(c in ("kanav-1", "kanav-2", "kanav-3") for c in x.get("chan") or [])):
+            code = vi.code_of(x.get("title"))
+        if code:
+            if code not in self.codes:
+                self.codes.add(code); self.count += 1
+            return
+        title = vi.title_key(x)
+        if not title:
+            self.count += 1
+            return
+        old = self.titles.get(title)
+        rank = self.priority.get(x["src"], 9)
+        if old is None:
+            self.titles[title] = (rank, 1); self.count += 1
+        elif rank == old[0]:
+            self.titles[title] = (rank, old[1] + 1); self.count += 1
+        elif rank < old[0]:
+            self.count += 1 - old[1]; self.titles[title] = (rank, 1)
+
+
 def crawl_lists(items, cursors):
     """Full catalog, incrementally.  Per list: head pages until two pages bring nothing new (new uploads, fresh
     counters), then the catalog walkers continue from their saved cursor into the back catalog until the list ends
@@ -307,6 +382,8 @@ def crawl_lists(items, cursors):
     head = int(os.environ.get("LIST_PAGES", "6"))
     deep = int(os.environ.get("BACKFILL_PAGES", "4000"))
     lock = threading.Lock()
+    budget = CatalogBudget(items)
+    raw_ceiling = max(len(items), sum(SRC_CAP.values()))
     per_src = {}
     for k in items:
         per_src[k.split(":", 1)[0]] = per_src.get(k.split(":", 1)[0], 0) + 1
@@ -314,12 +391,20 @@ def crawl_lists(items, cursors):
     for pg in _pagers():
         by_host.setdefault(pg[1], []).append(pg)
 
-    def page(fetch, p):
-        r = safe(fetch, p)
-        return r if r is not None else None
+    def page(fetch, p, cursor):
+        for attempt in range(3):
+            r = safe(fetch, p)
+            if r is not None:
+                cursor["last_success"] = int(time.time())
+                return r
+            cursor["last_error"] = getattr(_last_failure, "value", {"at": int(time.time()), "kind": "request_failed"})
+            if attempt < 2:
+                time.sleep(2 ** attempt * 2)
+        return None
 
     def take(key, fetch, ch, ext, p):
-        got = page(fetch, p)
+        c = cursors.setdefault(key, {"p": head + 1, "done": False})
+        got = page(fetch, p, c)
         if got is None:
             return None, 0
         new = 0
@@ -328,8 +413,9 @@ def crawl_lists(items, cursors):
                 if not it.get("id"):
                     continue
                 if f"{it['src']}:{it['id']}" not in items:
-                    if len(items) >= MAX_ITEMS:
+                    if budget.count >= MAX_ITEMS or len(items) >= raw_ceiling or per_src.get(it["src"], 0) >= SRC_CAP.get(it["src"], SRC_CAP_DEFAULT):
                         continue
+                    budget.add(dict(it, chan=sorted(set(it.get("chan") or []) | {ch["id"]})))
                     new += 1
                     per_src[it["src"]] = per_src.get(it["src"], 0) + 1
                 x = upsert(items, it, ch)
@@ -340,6 +426,8 @@ def crawl_lists(items, cursors):
 
     def run(host, pgs):
         for key, _h, walker, fetch, ch, ext in pgs:          # 1) heads
+            if key.startswith("missav:genre:"):
+                continue
             quiet = 0
             for p in range(1, head + 1):
                 if over(.3):
@@ -351,6 +439,12 @@ def crawl_lists(items, cursors):
                 if quiet >= 2 and walker:
                     break
         # 2) back catalog: the site's sections take turns page by page, up to the per-site cap
+        if host == "missav":
+            for pg in pgs:
+                c = cursors.setdefault(pg[0], {"p": 1 if pg[0].startswith("missav:genre:") else head + 1, "done": False})
+                if c.get("done") and c.get("done_reason") != "three_empty_pages":
+                    c.update(done=False, empty=0)
+                    c.pop("end", None)
         walk = [pg for pg in pgs if pg[2] and not cursors.setdefault(pg[0], {"p": head + 1, "done": False}).get("done")]
         state = {pg[0]: {"prev": None, "fails": 0} for pg in walk}
         cap = SRC_CAP.get(host, SRC_CAP_DEFAULT)
@@ -361,7 +455,7 @@ def crawl_lists(items, cursors):
                 key, fetch, ch, ext = pg[0], pg[3], pg[4], pg[5]
                 if over(.55):
                     return
-                if per_src.get(host, 0) >= cap or len(items) >= MAX_ITEMS:
+                if per_src.get(host, 0) >= cap or budget.count >= MAX_ITEMS or len(items) >= raw_ceiling:
                     return
                 c, s_ = cursors[key], state[key]
                 got, _new = take(key, fetch, ch, ext, c["p"])
@@ -372,16 +466,22 @@ def crawl_lists(items, cursors):
                     continue
                 s_["fails"] = 0
                 ids = [g.get("id") for g in got]
-                if not got or ids == s_["prev"]:
-                    s_["empty"] = s_.get("empty", 0) + 1
-                    if s_["empty"] >= 3:
-                        c["done"], c["end"] = True, c["p"]
+                raw_count = getattr(got, "raw_count", len(got))
+                if not raw_count:
+                    c["empty"] = c.get("empty", 0) + 1
+                    if c["empty"] >= 3:
+                        c.update(done=True, end=c["p"], done_reason="three_empty_pages")
                         bump(f"catalog_done:{key}")
                         walk.remove(pg)
                     else:
                         c["p"] += 1
                     continue
-                s_["empty"] = 0
+                c["empty"] = 0
+                if ids and ids == s_["prev"]:
+                    c["last_error"] = {"at": int(time.time()), "kind": "repeated_nonempty_page"}
+                    bump("catalog_repeat:" + key)
+                    walk.remove(pg)  # retry this page next run; never call it exhausted
+                    continue
                 s_["prev"] = ids
                 c["p"] += 1
 
@@ -414,17 +514,17 @@ def details(items, streams):
     """One worker per source (the per-host throttle keeps each site at ~1 req/s), all sources in parallel.
     Tags come from detail pages, so every item gets one; re-check every 30 days for new tags/counters."""
     import concurrent.futures as cf
-    cap = int(os.environ.get("DETAIL_CAP", "1500"))  # per source per run
+    cap = int(os.environ.get("DETAIL_CAP", "5000"))  # per source per run
     by = {}
     for x in items.values():
         if x["src"] in ("missav", "hanime", "kanav", "mrds", "cg51", "pinse", "xsj") and not x.get("banned") \
-                and (not x.get("dt") or x["dt"] < TODAY - 30 or not x.get("description_checked")
+                and ((not x.get("tags") and x.get("tag_checked", 0) < TODAY - 7) or not x.get("dt") or x["dt"] < TODAY - 30 or not x.get("description_checked")
                      or (x["src"] == "missav" and not x.get("localized_detail_checked"))) \
                 and (not x.get("detail_retry") or x["detail_retry"] <= TODAY):
             by.setdefault(x["src"], []).append(x)
 
     def work(src, todo):
-        todo.sort(key=lambda x: (bool(x.get("desc")), bool(x.get("dt")), bool(x.get("description_checked")) and (src != "missav" or bool(x.get("localized_detail_checked"))),
+        todo.sort(key=lambda x: (bool(x.get("tags")), bool(x.get("tag_checked")), bool(x.get("desc")), bool(x.get("dt")), bool(x.get("description_checked")) and (src != "missav" or bool(x.get("localized_detail_checked"))),
                                  x.get("detail_retry", 0), -(x.get("views") or 0)))
         fails = 0
         for x in todo[:cap]:
@@ -443,6 +543,7 @@ def details(items, streams):
             fails = 0
             x.pop("detail_attempts", None)
             x.pop("detail_retry", None)
+            x["tag_checked"] = TODAY
             x["description_checked"] = True
             if src == "missav":
                 x["localized_detail_checked"] = True
@@ -637,7 +738,28 @@ def _release_memory():
         trim(0)
 
 
-def build_db(items):
+def crawl_status(items, cursors):
+    sources = {}
+    for x in items.values():
+        row = sources.setdefault(x["src"], {"raw_count": 0, "tagged": 0})
+        row["raw_count"] += 1
+        row["tagged"] += bool(x.get("tags"))
+    for src, row in sources.items():
+        row["tagged_ratio"] = row["tagged"] / row["raw_count"] if row["raw_count"] else 0
+        row["cursors"] = {k: v.copy() for k, v in cursors.items() if k.split(":", 1)[0] == src}
+        row["last_success"] = max((c.get("last_success", 0) for c in row["cursors"].values()), default=0) or None
+        row["last_error"] = max((c["last_error"] for c in row["cursors"].values() if c.get("last_error")), key=lambda x: x["at"], default=None)
+    return {"snapshot_at": int(time.time()), "sources": sources, "raw_total": len(items),
+            "limits": {"total": MAX_ITEMS, "missav": SRC_CAP["missav"], "detail_per_source": int(os.environ.get("DETAIL_CAP", "5000"))}}
+
+
+def log_memory(stage):
+    import resource
+    rss = int(open("/proc/self/statm").read().split()[1]) * os.sysconf("SC_PAGE_SIZE") if os.path.exists("/proc/self/statm") else None
+    print("memory_stage", json.dumps({"stage": stage, "rss_bytes": rss, "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}), flush=True)
+
+
+def build_db(items, status=None):
     """prebuilt SQLite for the web app (video_db): the app never loads the crawler JSON."""
     import shutil
     import tempfile
@@ -647,6 +769,24 @@ def build_db(items):
     with tempfile.TemporaryDirectory() as work:
         db = Path(work) / "video.sqlite"
         stats = video_db.build(items, db, consume=True)
+        if stats["items"] > MAX_ITEMS:
+            raise RuntimeError("validated catalog exceeds VIDEO_MAX_ITEMS")
+        import sqlite3
+        with sqlite3.connect(db) as con:
+            if con.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise RuntimeError("catalog quick_check failed")
+            if status is not None:
+                status["total"] = stats["items"]
+                status["indexed_sources"] = dict(con.execute("SELECT substr(uid,1,instr(uid,':')-1),count(DISTINCT rid) FROM alias GROUP BY 1"))
+                tagged = dict(con.execute("SELECT substr(a.uid,1,instr(a.uid,':')-1),count(DISTINCT a.rid) FROM alias a WHERE EXISTS(SELECT 1 FROM f WHERE f.rid=a.rid AND facet='tags') GROUP BY 1"))
+                status["jp_total"] = con.execute("SELECT count(*) FROM f WHERE facet='source_group' AND val='jp'").fetchone()[0]
+                for src, row in status["sources"].items():
+                    row["raw_tagged_ratio"] = row.pop("tagged_ratio")
+                    row["count"] = status["indexed_sources"].get(src, 0)
+                    row["indexed_tagged"] = tagged.get(src, 0)
+                    row["tagged_ratio"] = tagged.get(src, 0) / row["count"] if row["count"] else 0
+                con.execute("INSERT OR REPLACE INTO meta VALUES('crawl_status',?)", (json.dumps(status,ensure_ascii=False,separators=(",",":")),))
+        log_memory("built")
         # The state has already been saved; release it before compression and
         # base64 uploads, which otherwise overlap the entire catalog in RAM.
         items.clear()
@@ -660,6 +800,7 @@ def build_db(items):
 def main():
     data, sha = load()
     items, streams = data.get("items", {}), data.get("streams", {})
+    log_memory("loaded")
     FANZA_PAT.update(data.get("fanza_pat") or {})
     cursors = data.get("cursors") or {}
     # a list marked finished is re-checked every 3 days from where it stopped (sites keep growing; a single bad
@@ -674,7 +815,9 @@ def main():
     else:
         streams = {}
     crawl_lists(items, cursors)
+    log_memory("lists")
     details(items, streams)
+    log_memory("details")
     if play:
         hanime_streams(items, streams, .8)
     else:
@@ -713,7 +856,10 @@ def main():
     if "body" in locals():
         del body
     _release_memory()
-    gz, st = build_db(items)
+    status = crawl_status(items, cursors)
+    log_memory("before_build")
+    gz, st = build_db(items, status)
+    log_memory("compressed")
     print("db", json.dumps(st), "gz_bytes", len(gz), flush=True)
     if os.environ.get("DATA_TOKEN"):
         put_parts(gz, f"video db {st['items']}")

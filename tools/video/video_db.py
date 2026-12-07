@@ -104,6 +104,53 @@ def _j(o):
     return json.dumps(o, ensure_ascii=False, separators=(",", ":"))
 
 
+SOURCE_GROUPS = {"missav,kanav": "jp", "hanime,mrds,cg51,pinse,xsj": "other"}
+DOMESTIC_CATEGORIES = ("国产", "国产AV", "国产传媒")
+KANAV_DOMESTIC_CHANNELS = ("kanav-4", "kanav-30", "kanav-32")
+
+
+def _group_sql(prefix=""):
+    domestic = ", ".join(map(repr, DOMESTIC_CATEGORIES))
+    channels = ", ".join(map(repr, KANAV_DOMESTIC_CHANNELS))
+    return (f"CASE WHEN {prefix}src='missav' OR ({prefix}src='kanav' AND "
+            f"coalesce(json_extract({prefix}card,'$.cat'),'') NOT IN ({domestic}) "
+            f"AND NOT EXISTS(SELECT 1 FROM f WHERE f.rid={prefix}rid AND f.facet='chan' AND f.val IN ({channels}))) "
+            "THEN 'jp' ELSE 'other' END")
+
+def _bigrams(value):
+    return " ".join(dict.fromkeys(value[i:i + 2].encode("utf8").hex() for i in range(len(value) - 1)))
+
+def ensure_bigram_search(path):
+    with sqlite3.connect(str(path), timeout=30) as con:
+        if con.execute("SELECT 1 FROM meta WHERE k='search_bigrams'").fetchone():
+            return
+        columns = {row[1] for row in con.execute("PRAGMA table_info(v)")}
+        if "description_n" not in columns:
+            return
+        con.execute("PRAGMA cache_size=-8192")
+        con.execute("PRAGMA temp_store=FILE")
+        con.execute("BEGIN IMMEDIATE")
+        if con.execute("SELECT 1 FROM meta WHERE k='search_bigrams'").fetchone():
+            return
+        con.execute("CREATE VIRTUAL TABLE IF NOT EXISTS video_bi USING fts5(g,content='',detail=none)")
+        rows = con.execute("SELECT rid,hay,description_n FROM v")
+        con.executemany("INSERT INTO video_bi(rowid,g) VALUES(?,?)",
+                        ((rid, _bigrams(hay + "\n" + desc)) for rid,hay,desc in rows))
+        con.execute("INSERT INTO video_bi(video_bi) VALUES('optimize')")
+        con.execute("INSERT INTO meta VALUES('search_bigrams','true')")
+
+def ensure_source_groups(path):
+    """Backfill locally cached catalog artifacts, including older producer versions."""
+    try:
+        with sqlite3.connect(str(path), timeout=30) as con:
+            if con.execute("SELECT 1 FROM meta WHERE k='source_groups'").fetchone():
+                return
+            con.execute("DELETE FROM f WHERE facet='source_group'")
+            con.execute(f"INSERT INTO f SELECT 'source_group', {_group_sql('v.')}, v.rid FROM v")
+            con.execute("INSERT INTO meta VALUES('source_groups','true')")
+    except sqlite3.Error:
+        LOG.warning("Video source groups could not be cached for %s", path)
+
 def build(raw_items, path, built=None, now=None, *, consume=False):
     """raw crawler items -> SQLite file at `path`. Returns stats."""
     now = int(now or time.time())
@@ -111,7 +158,11 @@ def build(raw_items, path, built=None, now=None, *, consume=False):
     keep = vi.hanime_stream
     vi.hanime_stream = lambda *a, **k: {}   # no in-site playback; never load the legacy JSON index here
     try:
-        return _build(raw_items, path, built, now, today, consume=consume)
+        result = _build(raw_items, path, built, now, today, consume=consume)
+        ensure_source_groups(path)
+        ensure_bigram_search(path)
+        result["bytes"] = Path(path).stat().st_size
+        return result
     finally:
         vi.hanime_stream = keep
 
