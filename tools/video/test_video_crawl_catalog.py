@@ -72,6 +72,16 @@ class CatalogRecoveryTest(unittest.TestCase):
         self.assertFalse(vi.allowed(loaded['items']['cg51:1']))
         self.assertEqual(loaded['items']['missav:abc-001']['tags'],['制服'])
 
+    def test_consuming_build_keeps_existing_policy_and_cardinality(self):
+        import video_db as db, tempfile, pathlib
+        rows={'missav:abc-001':{'src':'missav','id':'abc-001','title':'ABC-001','tags':['制服']},'cg51:bad':{'src':'cg51','id':'bad','title':'ordinary','tags':['吃瓜']}}
+        import video_index as vi
+        expected=len(vi.prepare(rows))
+        with tempfile.TemporaryDirectory() as tmp:
+            result=db.build(rows,pathlib.Path(tmp)/'catalog.sqlite',consume=True)
+        self.assertEqual(result['items'],expected)
+        self.assertEqual(rows,{})
+
     def test_snapshot_reports_counts_and_unknown_success_honestly(self):
         status=c.crawl_status({'a':{'src':'missav','tags':['x']},'b':{'src':'missav'}},{'missav:new':{'p':2012,'done':True}})
         row=status['sources']['missav']

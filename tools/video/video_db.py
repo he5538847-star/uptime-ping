@@ -186,6 +186,20 @@ def _inferred_tags(rows):
 
 
 def _build(raw_items, path, built, now, today, *, consume=False):
+    if consume:
+        # The source snapshot is already persisted. Discard rows rejected by
+        # the EXISTING prepare() predicate before allocating normalized rows.
+        # This changes allocation order only, never the content policy.
+        for uid in list(raw_items):
+            row = raw_items[uid]
+            probe = row if row.get("src") else dict(row, src=uid.split(":", 1)[0])
+            if not vi.allowed(probe):
+                del raw_items[uid]
+        import gc, ctypes
+        gc.collect()
+        trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+        if trim is not None:
+            trim(0)
     xs = vi.prepare(raw_items, copy_rows=not consume, search_fields=False)
     history_ready = any(len(x.get("h") or []) > 1 for x in xs)
     if consume:
