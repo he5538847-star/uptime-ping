@@ -272,7 +272,7 @@ def missav_fetch(path):
             return page
         except Exception as e:  # noqa: BLE001 - mirror failover
             last = e
-    raise SourceError(f"missav mirrors down: {last}")
+    raise SourceError(f"missav mirrors down: {last}") from last
 
 
 def missav_list_parse(page):
@@ -310,6 +310,8 @@ def missav_search(q="", genre="", sort="", page=1):
     def parse():
         html = missav_fetch(path)
         items = missav_list_parse(html)
+        if not items and any(marker in html.lower() for marker in ("cf-chl-", "just a moment", "checking your browser")):
+            raise SourceError("missav challenge page")
         if 'class="thumbnail group"' in html and not items:
             raise SourceError("missav list parse failed")
         return items

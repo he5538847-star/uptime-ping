@@ -333,7 +333,7 @@ def title_key(x):
     return k if len(k) >= 8 else ""
 
 
-def prepare(raw_items, *, copy_rows=True, search_fields=True):
+def prepare(raw_items, *, copy_rows=True, search_fields=True, compact=False):
     rows = []
     for uid, x in raw_items.items():
         x = dict(x) if copy_rows else x
@@ -386,22 +386,28 @@ def prepare(raw_items, *, copy_rows=True, search_fields=True):
             _relevance_fields(x)
     tot = {}
     for x in out:
-        x["alts"] = [{"src": a["src"], "id": a["id"]} for a in x.get("_alt_rows", [])]
-        x["sites"] = [x["src"]] + [a["src"] for a in x.get("_alt_rows", [])]
-        x["has_sub"] = _sub(x) or any(_sub(a) for a in x.get("_alt_rows", []))
-        x["dur_min"] = _dur_min(x.get("duration"))
-        x["created_day"] = _day(x.get("date")) or x.get("first")
-        x["views_all"] = sum(m.get("views") or 0 for m in [x] + x.get("_alt_rows", []))
-        for s, c in _counts(x).items():
-            tot[s] = tot.get(s, 0) + c
+        for source, count in _counts(x).items():
+            tot[source] = tot.get(source, 0) + count
     _XT.clear()
     _XT.update(tot)
     _calibrate(out)
-    for x in out:
-        x["x_rating"], x["x_rating_n"] = _rating(_parts(x))
-        x["xheat"] = _heat(_counts(x))
-        x["xscore"] = _xscore(x["xheat"], x["x_rating"])
+    if not compact:
+        for x in out:
+            finish_row(x)
     return out
+
+
+def finish_row(x):
+    """Allocate derived fields only for the row being written by consuming builds."""
+    x["alts"] = [{"src": a["src"], "id": a["id"]} for a in x.get("_alt_rows", [])]
+    x["sites"] = [x["src"]] + [a["src"] for a in x.get("_alt_rows", [])]
+    x["has_sub"] = _sub(x) or any(_sub(a) for a in x.get("_alt_rows", []))
+    x["dur_min"] = _dur_min(x.get("duration"))
+    x["created_day"] = _day(x.get("date")) or x.get("first")
+    x["views_all"] = sum(m.get("views") or 0 for m in [x] + x.get("_alt_rows", []))
+    x["x_rating"], x["x_rating_n"] = _rating(_parts(x))
+    x["xheat"] = _heat(_counts(x))
+    x["xscore"] = _xscore(x["xheat"], x["x_rating"])
 
 
 # ---------- load ----------

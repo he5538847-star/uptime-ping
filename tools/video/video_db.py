@@ -186,7 +186,21 @@ def _inferred_tags(rows):
 
 
 def _build(raw_items, path, built, now, today, *, consume=False):
-    xs = vi.prepare(raw_items, copy_rows=not consume, search_fields=False)
+    if consume:
+        # The source snapshot is already persisted. Discard rows rejected by
+        # the EXISTING prepare() predicate before allocating normalized rows.
+        # This changes allocation order only, never the content policy.
+        for uid in list(raw_items):
+            row = raw_items[uid]
+            probe = row if row.get("src") else dict(row, src=uid.split(":", 1)[0])
+            if not vi.allowed(probe):
+                del raw_items[uid]
+        import gc, ctypes
+        gc.collect()
+        trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+        if trim is not None:
+            trim(0)
+    xs = vi.prepare(raw_items, copy_rows=not consume, search_fields=False, compact=consume)
     history_ready = any(len(x.get("h") or []) > 1 for x in xs)
     if consume:
         raw_items.clear()
@@ -197,6 +211,8 @@ def _build(raw_items, path, built, now, today, *, consume=False):
     rngs = {w: hg.window_range(w, today) for w in WINDOWS}
     vrows, frows, mrows, arows = [], [], [], []
     for rid, x in enumerate(xs, 1):
+        if consume:
+            vi.finish_row(x)
         vi._relevance_fields(x)
         card = vi._card(dict(x, _alt_rows=x.get("_alt_rows", [])))
         card.pop("playable", None)

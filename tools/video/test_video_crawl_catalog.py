@@ -66,11 +66,42 @@ class CatalogRecoveryTest(unittest.TestCase):
 
     def test_streamed_loader_preserves_lists_and_filter_inputs(self):
         import io,gzip,json,video_index as vi
-        original={'items':{'cg51:1':{'src':'cg51','id':'1','title':'ordinary','tags':['吃瓜'],'actresses':['name'],'chan':['cg51-gcjq']},'missav:abc-001':{'src':'missav','id':'abc-001','title':'ABC-001','tags':['制服'],'actresses':['A','B'],'chan':['missav']}}}
+        original={'items':{'cg51:1':{'src':'cg51','id':'1','title':'ordinary','tags':['吃瓜'],'actresses':['name'],'chan':['cg51-gcjq']},'missav:abc-001':{'src':'missav','id':'abc-001','title':'ABC-001','tags':['制服'],'actresses':['A','B'],'chan':['missav'],'h':[[20000,42,5],[20001,45,5]]}}}
         loaded=c._load_state(io.BytesIO(gzip.compress(json.dumps(original).encode())))
-        self.assertEqual(loaded,original)
+        self.assertEqual(json.loads(json.dumps(loaded)),original)
         self.assertFalse(vi.allowed(loaded['items']['cg51:1']))
         self.assertEqual(loaded['items']['missav:abc-001']['tags'],['制服'])
+
+    def test_consuming_build_keeps_existing_policy_and_cardinality(self):
+        import video_db as db, tempfile, pathlib
+        rows={'missav:abc-001':{'src':'missav','id':'abc-001','title':'ABC-001','tags':['制服']},'cg51:bad':{'src':'cg51','id':'bad','title':'ordinary','tags':['吃瓜']}}
+        import video_index as vi
+        expected=len(vi.prepare(rows))
+        with tempfile.TemporaryDirectory() as tmp:
+            result=db.build(rows,pathlib.Path(tmp)/'catalog.sqlite',consume=True)
+        self.assertEqual(result['items'],expected)
+        self.assertEqual(rows,{})
+
+    def test_consuming_build_is_sql_equivalent_to_regular_build(self):
+        import video_db as db, tempfile, pathlib, sqlite3, copy
+        rows={'missav:abc-001':{'src':'missav','id':'abc-001','title':'ABC-001','code':'ABC-001','tags':['制服'],'views':100,'h':[[20790,90,0],[20794,100,0]]},'kanav:1':{'src':'kanav','id':'1','title':'ABC-001','code':'ABC-001','tags':['丝袜'],'views':50,'chan':['kanav-1']},'cg51:bad':{'src':'cg51','id':'bad','title':'ordinary','tags':['吃瓜']},'hanime:2':{'src':'hanime','id':'2','title':'an independent long title','views':1000,'like_pct':95,'genre':'裏番','cat':'动漫'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            paths=[pathlib.Path(tmp)/'normal.sqlite',pathlib.Path(tmp)/'consumed.sqlite']
+            for consume,path in zip((False,True),paths):db.build(copy.deepcopy(rows),path,now=1796648836,consume=consume)
+            cons=[sqlite3.connect(p) for p in paths]
+            for table in ('v','f','m','alias','meta','inferred_tag'):
+                self.assertEqual(sorted(cons[0].execute('SELECT * FROM '+table).fetchall()),sorted(cons[1].execute('SELECT * FROM '+table).fetchall()),table)
+            for con in cons:con.close()
+
+    def test_challenge_is_not_an_empty_catalog_page(self):
+        import video_reader as reader
+        with patch.object(reader,'missav_fetch',return_value='<title>MissAV Just a moment</title>cf-chl-test'):
+            with self.assertRaises(reader.SourceError):reader.missav_search('', '', 'new', 99887)
+
+    def test_invalid_crawl_mode_does_not_load_or_publish(self):
+        with patch.dict(os.environ,{'VIDEO_CRAWL_MODE':'typo'}),patch.object(c,'load') as load:
+            with self.assertRaises(ValueError):c.main()
+            load.assert_not_called()
 
     def test_snapshot_reports_counts_and_unknown_success_honestly(self):
         status=c.crawl_status({'a':{'src':'missav','tags':['x']},'b':{'src':'missav'}},{'missav:new':{'p':2012,'done':True}})

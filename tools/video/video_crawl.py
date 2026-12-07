@@ -158,7 +158,27 @@ def _load_state(file):
             key = keys.setdefault(key, key) if len(keys) < 1024 else keys.get(key, key)
             super().__setitem__(key, compact(value) if key in shared_fields else value)
     with gzip.GzipFile(fileobj=file, mode="rb") as unpacked:
-        return next(ijson.items(unpacked, "", use_float=True, map_type=SharedKeys))
+        data = next(ijson.items(unpacked, "", use_float=True, map_type=SharedKeys))
+    # ijson attaches arrays before filling them. Share their immutable strings
+    # only AFTER parsing is complete, retaining the actual list and all values.
+    history_ints = {}
+    def small_int(value):
+        if isinstance(value, int):
+            if len(history_ints) < 65536:
+                return history_ints.setdefault(value, value)
+            return history_ints.get(value, value)
+        return value
+    for row in data.get("items", {}).values():
+        for history in ("h", "jh", "fh"):
+            if isinstance(row.get(history), list):
+                row[history] = [tuple(small_int(v) for v in point) for point in row[history]]
+        for field in ("tags", "actresses", "chan"):
+            array = row.get(field)
+            if isinstance(array, list):
+                for i, value in enumerate(array):
+                    array[i] = compact(value)
+    values.clear()
+    return data
 
 
 def load():
@@ -253,8 +273,8 @@ def safe(fn, *a):
         _backoff.clear()
         return r
     except Exception as e:  # noqa: BLE001
-        _last_failure.value = {"at": int(time.time()), "kind": type(e).__name__}
-        m = re.match(r"([\w.-]+) (\d{3})$", str(e))
+        _last_failure.value = {"at": int(time.time()), "kind": type(e.__cause__ or e).__name__}
+        m = re.search(r"([\w.-]+) (\d{3})$", str(e))
         if m:
             _last_failure.value["http_status"] = int(m.group(2))
         bump("err:" + (f"{m.group(1)}:{m.group(2)}" if m else type(e).__name__))
@@ -799,6 +819,9 @@ def build_db(items, status=None):
 
 
 def main():
+    mode = os.environ.get("VIDEO_CRAWL_MODE", "")
+    if mode not in ("", "missav-details"):
+        raise ValueError("unknown VIDEO_CRAWL_MODE")
     data, sha = load()
     items, streams = data.get("items", {}), data.get("streams", {})
     log_memory("loaded")
@@ -815,16 +838,18 @@ def main():
         hanime_streams(items, streams, .25)
     else:
         streams = {}
-    crawl_lists(items, cursors)
+    if mode != "missav-details":
+        crawl_lists(items, cursors)
     log_memory("lists")
-    details(items, streams)
+    details({k: x for k, x in items.items() if x["src"] == "missav"} if mode == "missav-details" else items, streams)
     log_memory("details")
     if play:
         hanime_streams(items, streams, .8)
     else:
         streams = {}
-    javdb(items)
-    fanza(items)
+    if mode != "missav-details":
+        javdb(items)
+        fanza(items)
     for x in items.values():
         snap(x)
     # catalog items are walked once, so "unseen" no longer means gone; banned ones are dropped
