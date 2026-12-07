@@ -10,7 +10,8 @@ IOSchedulingClass=idle
 MemoryMax=740M
 MemorySwapMax=0
 CPUQuota=100%
-# Includes waiting for the other heavy crawlers; the request budget starts afterwards.
-TimeoutStartSec=10h
+# Wrapper bounds lock waiting and execution to its three-hour night slot.
+TimeoutStartSec=3h
+TimeoutStopSec=20s
 StandardOutput=append:/var/log/crawl-missav-details.log
 StandardError=append:/var/log/crawl-missav-details.log
