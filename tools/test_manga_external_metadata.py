@@ -28,7 +28,8 @@ class MetadataTest(unittest.TestCase):
             api.request('GET', 'https://example.invalid/1')
             api.request('GET', 'https://example.invalid/2')
         self.assertGreaterEqual(starts[1] - starts[0], 3)
-        self.assertGreaterEqual(starts[2] - starts[1], 1.05)
+        self.assertGreaterEqual(starts[2] - starts[1], 1.0)
+        self.assertAlmostEqual(starts[2] - starts[1], 1.05)
 
     def test_cached_subject_is_not_requested_and_duplicate_ids_only_once(self):
         with tempfile.TemporaryDirectory() as root:
