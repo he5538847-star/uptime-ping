@@ -64,6 +64,14 @@ class CatalogRecoveryTest(unittest.TestCase):
         budget.add({'src':'missav','id':'abc-002','code':'ABC-002','title':'ABC-002'})
         self.assertEqual(budget.count,len(vi.prepare(rows))+1)
 
+    def test_streamed_loader_preserves_lists_and_filter_inputs(self):
+        import io,gzip,json,video_index as vi
+        original={'items':{'cg51:1':{'src':'cg51','id':'1','title':'ordinary','tags':['吃瓜'],'actresses':['name'],'chan':['cg51-gcjq']},'missav:abc-001':{'src':'missav','id':'abc-001','title':'ABC-001','tags':['制服'],'actresses':['A','B'],'chan':['missav']}}}
+        loaded=c._load_state(io.BytesIO(gzip.compress(json.dumps(original).encode())))
+        self.assertEqual(loaded,original)
+        self.assertFalse(vi.allowed(loaded['items']['cg51:1']))
+        self.assertEqual(loaded['items']['missav:abc-001']['tags'],['制服'])
+
     def test_snapshot_reports_counts_and_unknown_success_honestly(self):
         status=c.crawl_status({'a':{'src':'missav','tags':['x']},'b':{'src':'missav'}},{'missav:new':{'p':2012,'done':True}})
         row=status['sources']['missav']
