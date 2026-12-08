@@ -329,6 +329,30 @@ def missav_page(sort, page, genre=""):
     return CatalogPage(vr.missav_search("", genre, sort, page) or {})
 
 
+MISSAV_FC2_PATHS = ("/cn/fc2", "/cn/fc2-ppv", "/cn/amateur/fc2", "/cn/dm/fc2")
+
+
+def _missav_path_page(path, page=1):
+    full = f"{path}?page={page}" if page > 1 else path
+    html = vr.missav_fetch(full)
+    raw = vr.missav_list_parse(html)
+    if not raw and any(marker in html.lower() for marker in ("cf-chl-", "just a moment", "checking your browser")):
+        raise vr.SourceError("missav challenge page")
+    if 'class="thumbnail group"' in html and not raw:
+        raise vr.SourceError("missav list parse failed")
+    items = [i for i in raw if not vr.TITLE_BANNED.search(i["title"])]
+    return CatalogPage({"items": items, "raw_count": len(raw)})
+
+
+def missav_fc2_path():
+    """Probe candidate FC2 list paths and return the first one that parses items."""
+    for path in MISSAV_FC2_PATHS:
+        got = safe(_missav_path_page, path, 1)
+        if got and getattr(got, "raw_count", len(got)):
+            return path
+    return None
+
+
 def missav_genres():
     """Discover real site partitions; preserve the existing genre exclusion rules."""
     from urllib.parse import unquote
@@ -362,6 +386,10 @@ def _pagers():
             for genre in safe(missav_genres) or []:
                 out.append(("missav:genre:" + genre, "missav", True,
                             lambda p, g=genre: missav_page("new", p, g), ch, None))
+            fc2_path = missav_fc2_path()
+            if fc2_path:
+                out.append(("missav:fc2", "missav", True,
+                            lambda p, path=fc2_path: _missav_path_page(path, p), ch, None))
         elif src == "pinse":
             for sort in ("new", "views", "like", ""):
                 out.append((f"pinse:{sort}", "pinse", sort == "new",
@@ -549,6 +577,8 @@ def _apply_detail(x, d, streams):
         x["banned"] = True
         return
     x["desc"] = d.get("desc") or ""
+    if not x.get("cover") and d.get("cover"):
+        x["cover"] = vr.img(d["cover"])
     for k in ("tags", "actresses", "maker", "director", "label", "jp_title", "localized_title"):
         if d.get(k):
             x[k] = d[k]
@@ -573,12 +603,13 @@ def details(items, streams):
     for x in items.values():
         if x["src"] in ("missav", "hanime", "kanav", "mrds", "cg51", "pinse", "xsj") and not x.get("banned") \
                 and ((not x.get("tags") and x.get("tag_checked", 0) < TODAY - 7) or not x.get("dt") or x["dt"] < TODAY - 30 or not x.get("description_checked")
-                     or (x["src"] == "missav" and not x.get("localized_detail_checked"))) \
+                     or (x["src"] == "missav" and not x.get("localized_detail_checked"))
+                     or (x["src"] == "cg51" and not x.get("cover"))) \
                 and (not x.get("detail_retry") or x["detail_retry"] <= TODAY):
             by.setdefault(x["src"], []).append(x)
 
     def work(src, todo):
-        todo.sort(key=lambda x: (bool(x.get("tags")), bool(x.get("tag_checked")), bool(x.get("desc")), bool(x.get("dt")), bool(x.get("description_checked")) and (src != "missav" or bool(x.get("localized_detail_checked"))),
+        todo.sort(key=lambda x: (not (src == "cg51" and not x.get("cover")), bool(x.get("tags")), bool(x.get("tag_checked")), bool(x.get("desc")), bool(x.get("dt")), bool(x.get("description_checked")) and (src != "missav" or bool(x.get("localized_detail_checked"))),
                                  x.get("detail_retry", 0), -(x.get("views") or 0)))
         fails = 0
         for x in todo[:cap]:
