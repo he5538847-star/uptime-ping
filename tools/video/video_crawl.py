@@ -809,8 +809,28 @@ def crawl_status(items, cursors):
         row["last_success"] = max([c.get("last_success", 0) for c in row["cursors"].values()] + [detail.get("last_detail_success", 0)]) or None
         row["last_new_item"] = max((c.get("last_new_item", 0) for c in row["cursors"].values()), default=0) or None
         row["last_error"] = max([c["last_error"] for c in row["cursors"].values() if c.get("last_error")] + ([detail["last_error"]] if detail.get("last_error") else []), key=lambda x: x["at"], default=None)
-    return {"snapshot_at": int(time.time()), "sources": sources, "raw_total": len(items),
+    return {"snapshot_at": int(time.time()), "sources": sources, "raw_total": len(items), "mem": mem_marks,
             "limits": {"total": MAX_ITEMS, "missav": SRC_CAP["missav"], "detail_per_source": int(os.environ.get("DETAIL_CAP", "5000"))}}
+
+
+mem_marks = {}
+
+
+def mem_mark(stage):
+    import resource
+    rss_mb = 0.0
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    rss_mb = round(int(line.split()[1]) / 1024, 1)
+                    break
+    except OSError:
+        pass
+    peak_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+    mem_marks[stage] = peak_mb
+    print(f"mem stage={stage} rss_mb={rss_mb} peak_mb={peak_mb}", flush=True)
+    return rss_mb, peak_mb
 
 
 def log_memory(stage):
@@ -858,12 +878,15 @@ def build_db(items, status=None, *, output=None):
 
 
 def main():
+    mem_marks.clear()
+    mem_mark("start")
     mode = os.environ.get("VIDEO_CRAWL_MODE", "")
     if mode not in ("", "missav-details"):
         raise ValueError("unknown VIDEO_CRAWL_MODE")
     data, sha = load()
     items, streams = data.get("items", {}), data.get("streams", {})
     log_memory("loaded")
+    mem_mark("loaded")
     source_observations.clear()
     source_observations.update(data.get("source_diagnostics") or {})
     FANZA_PAT.update(data.get("fanza_pat") or {})
@@ -882,8 +905,10 @@ def main():
     if mode != "missav-details":
         crawl_lists(items, cursors)
     log_memory("lists")
+    mem_mark("crawled")
     details({k: x for k, x in items.items() if x["src"] == "missav"} if mode == "missav-details" else items, streams)
     log_memory("details")
+    mem_mark("details")
     if play:
         hanime_streams(items, streams, .8)
     else:
@@ -923,14 +948,17 @@ def main():
     _release_memory()
     status = crawl_status(items, cursors)
     log_memory("before_build")
+    mem_mark("before_build")
     with tempfile.TemporaryDirectory(prefix="video-artifact-") as artifact_work:
         gz, st = build_db(items, status, output=Path(artifact_work) / "video.sqlite.gz")
         log_memory("compressed")
+        mem_mark("after_build")
         print("db", json.dumps(st), "gz_bytes", artifact_size(gz), flush=True)
         if os.environ.get("DATA_TOKEN"):
             put_parts(gz, f"video db {st['items']}")
         else:
             shutil.copyfile(gz, os.environ.get("DB_OUT", "/tmp/video.sqlite.gz"))
+    mem_mark("after_upload")
 
 
 
