@@ -24,7 +24,13 @@ import httpx
 UA = os.environ.get("VIDEO_UA", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 
-HANIME_HOST = os.environ.get("HANIME_HOST", "https://hanime1.me").rstrip("/")
+HANIME_HOST = os.environ.get("HANIME_HOST", "https://hanimeone.me").rstrip("/")
+HANIME_FALLBACK_HOSTS = [
+    h.strip().rstrip("/")
+    for h in os.environ.get("HANIME_FALLBACK_HOSTS", "https://hanime1.me").split(",")
+    if h.strip()
+]
+HANIME_HOSTS = list(dict.fromkeys(h for h in [HANIME_HOST, *HANIME_FALLBACK_HOSTS] if h))
 MISSAV_HOSTS = [h.rstrip("/") for h in os.environ.get(
     "MISSAV_HOSTS", "https://www.missav2.one,https://missav123.com,https://www.missav8.net,https://www.missav9.net"
 ).split(",") if h.strip()]
@@ -100,7 +106,9 @@ IMG_PROXY_HOSTS = {"cdn-image.fplayer.cc", "vdownload.hembed.com", "pic.mmgbaa.c
 
 
 class SourceError(Exception):
-    pass
+    def __init__(self, message="", *, http_status=None):
+        super().__init__(message)
+        self.http_status = http_status
 
 
 # ---------------------------------------------------------------- http + cache
@@ -142,7 +150,7 @@ def fetch(url, referer=None):
     headers = {"Referer": referer} if referer else {}
     r = client().get(url, headers=headers)
     if r.status_code != 200:
-        raise SourceError(f"{host} {r.status_code}")
+        raise SourceError(f"{host} {r.status_code}", http_status=r.status_code)
     return r.text
 
 
@@ -184,6 +192,32 @@ def parse_count(s):
 
 
 # ---------------------------------------------------------------- hanime
+_hanime_host = HANIME_HOSTS[0] if HANIME_HOSTS else HANIME_HOST
+
+
+def _is_403(err: SourceError) -> bool:
+    if err.http_status is not None:
+        return err.http_status == 403
+    return str(err).rstrip().endswith(" 403")
+
+
+def hanime_fetch(path):
+    global _hanime_host
+    hosts = [h for h in [_hanime_host, *(h for h in HANIME_HOSTS if h != _hanime_host)] if h]
+    first_err = None
+    for h in hosts:
+        try:
+            page = fetch(h + path)
+            _hanime_host = h
+            return page, h
+        except SourceError as e:
+            if not _is_403(e):
+                raise
+            if first_err is None:
+                first_err = e
+    raise first_err
+
+
 def hanime_list_parse(page_html):
     items = []
     for block in re.split(r'<div title="', page_html)[1:]:
@@ -223,12 +257,12 @@ def hanime_search(q="", genre="", sort="", page=1):
         params["sort"] = HANIME_SORTS[sort]
     if page > 1:
         params["page"] = page
-    url = f"{HANIME_HOST}/search?" + urlencode(params)
-    items = cached("h:" + url, 600, lambda: hanime_list_parse(fetch(url)))
+    path = "/search?" + urlencode(params)
+    items = cached("h:" + path, 600, lambda: hanime_list_parse(hanime_fetch(path)[0]))
     return {"items": items, "has_more": len(items) >= 20}
 
 
-def hanime_detail_parse(page, vid):
+def hanime_detail_parse(page, vid, host=None):
     def meta(p):
         m = re.search(r'<meta property="%s" content="([^"]*)"' % re.escape(p), page)
         return html.unescape(m.group(1)) if m else ""
@@ -243,17 +277,21 @@ def hanime_detail_parse(page, vid):
     genre = ""
     gm = re.search(r'genre=([^"&]+)"[^>]*>\s*([^<]+)<', page)
     banned = any(t in HANIME_BANNED_GENRES for t in tags) or "AI生成" in page[:4000]
+    origin_host = (host or _hanime_host or HANIME_HOST).rstrip("/")
     return {"src": "hanime", "id": vid, "title": title, "cover": img(meta("og:image")),
             "views": parse_count(views.group(1)) if views else 0, "date": views.group(2) if views else "",
             "tags": tags, "desc": desc, "duration": meta("og:video:duration"), "banned": banned,
-            "_sources": sources, "origin": f"{HANIME_HOST}/watch?v={vid}"}
+            "_sources": sources, "origin": f"{origin_host}/watch?v={vid}"}
 
 
 def hanime_detail(vid):
     if not re.fullmatch(r"\d{1,9}", vid or ""):
         raise SourceError("bad id")
-    url = f"{HANIME_HOST}/watch?v={vid}"
-    return cached("hd:" + vid, 900, lambda: hanime_detail_parse(fetch(url), vid))
+    path = f"/watch?v={vid}"
+    def load():
+        page, host = hanime_fetch(path)
+        return hanime_detail_parse(page, vid, host=host)
+    return cached("hd:" + vid, 900, load)
 
 
 # ---------------------------------------------------------------- missav
@@ -473,7 +511,7 @@ def kanav_fetch(url):
         time.sleep(min(wait, 5))
     r = client().get(url, headers={"User-Agent": KANAV_UA})
     if r.status_code != 200:
-        raise SourceError(f"{host} {r.status_code}")
+        raise SourceError(f"{host} {r.status_code}", http_status=r.status_code)
     return r.text
 
 
