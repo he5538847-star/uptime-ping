@@ -609,31 +609,34 @@ BUILDER = ("upload_windows.py", "latest_publication.py", "manga_main_reader.py",
 def build_app_db(idx, snap):
     """The app no longer loads index.json.gz (OOM on the 512 MB instance, 2026-11-28): it queries a prebuilt
     SQLite. Build it with the app's own builder (handoff/manga_main/builder/) and upload manga_main.sqlite.gz."""
-    import subprocess, tempfile
+    import shutil, subprocess, tempfile
     d = tempfile.mkdtemp(prefix="mmb_")
-    for f in BUILDER:
-        meta = gh("GET", "builder/" + f)
-        if not meta:
-            continue
-        if meta["git_url"].startswith("file://"):
-            raw = open(meta["git_url"][7:], "rb").read()
-        else:
-            req = urllib.request.Request(meta["git_url"], headers={"Authorization": "Bearer " + os.environ["DATA_TOKEN"],
-                                                                   "Accept": "application/vnd.github.raw", "User-Agent": "snap"})
-            raw = urllib.request.urlopen(req, timeout=300).read()
-        open(os.path.join(d, f), "wb").write(raw)
-    for name, data in (("index.json.gz", idx), ("snapshots.json.gz", snap)):
-        with gzip.open(os.path.join(d, name), "wt", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "httpx"], check=False, capture_output=True)
-    subprocess.run([sys.executable, "manga_main_reader.py", "build", "index.json.gz", "snapshots.json.gz",
-                    "manga_main.sqlite"], cwd=d, check=True)
-    gz_path = os.path.join(d, "manga_main.sqlite.gz")
-    with open(os.path.join(d, "manga_main.sqlite"), "rb") as src, gzip.GzipFile(gz_path, "wb", compresslevel=9, mtime=0) as dst:
-        while buf := src.read(1 << 20):
-            dst.write(buf)
-    nbytes, nparts = put_parts("manga_main.sqlite.gz", gz_path, "manga_main: prebuilt SQLite")
-    print(f"app SQLite: {nbytes // 1024} KB in {nparts} parts")
+    try:
+        for f in BUILDER:
+            meta = gh("GET", "builder/" + f)
+            if not meta:
+                continue
+            if meta["git_url"].startswith("file://"):
+                raw = open(meta["git_url"][7:], "rb").read()
+            else:
+                req = urllib.request.Request(meta["git_url"], headers={"Authorization": "Bearer " + os.environ["DATA_TOKEN"],
+                                                                       "Accept": "application/vnd.github.raw", "User-Agent": "snap"})
+                raw = urllib.request.urlopen(req, timeout=300).read()
+            open(os.path.join(d, f), "wb").write(raw)
+        for name, data in (("index.json.gz", idx), ("snapshots.json.gz", snap)):
+            with gzip.open(os.path.join(d, name), "wt", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "httpx"], check=False, capture_output=True)
+        subprocess.run([sys.executable, "manga_main_reader.py", "build", "index.json.gz", "snapshots.json.gz",
+                        "manga_main.sqlite"], cwd=d, check=True)
+        gz_path = os.path.join(d, "manga_main.sqlite.gz")
+        with open(os.path.join(d, "manga_main.sqlite"), "rb") as src, gzip.GzipFile(gz_path, "wb", compresslevel=9, mtime=0) as dst:
+            while buf := src.read(1 << 20):
+                dst.write(buf)
+        nbytes, nparts = put_parts("manga_main.sqlite.gz", gz_path, "manga_main: prebuilt SQLite")
+        print(f"app SQLite: {nbytes // 1024} KB in {nparts} parts")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 GAP = 0.8
