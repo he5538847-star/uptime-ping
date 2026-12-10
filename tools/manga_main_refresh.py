@@ -22,14 +22,22 @@ DROP_THEMES = {"zhenren", "zazhifuzengxiezhenji"}
 T2S = {}
 
 
+PART_BYTES = 8 << 20
+PART_LIMIT = 30 << 20
+
+
 # ---------------------------------------------------------------- data repo
 def gh(method, path, body=None):
     if os.environ.get("DRY_DIR"):  # local test: the data repo is a folder
         f = os.path.join(os.environ["DRY_DIR"], path)
         if method == "GET":
             return {"sha": "x", "git_url": "file://" + f} if os.path.exists(f) else None
+        if method == "DELETE":
+            if os.path.exists(f):
+                os.remove(f)
+            return {}
         open(f, "wb").write(base64.b64decode(body["content"]))
-        return {}
+        return {"content": {"sha": "x"}}
     req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/contents/{BASE}{path}", method=method,
                                  data=json.dumps(body).encode() if body else None,
                                  headers={"Authorization": "Bearer " + os.environ["DATA_TOKEN"],
@@ -49,20 +57,81 @@ def gh(method, path, body=None):
         time.sleep(10 * (attempt + 1))
 
 
+def _raw(url):
+    if url.startswith("file://"):
+        return open(url[7:], "rb").read()
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["DATA_TOKEN"],
+                                               "Accept": "application/vnd.github.raw", "User-Agent": "snap"})
+    return urllib.request.urlopen(req, timeout=300).read()
+
+
+def _iter_parts(src):
+    if isinstance(src, (bytes, bytearray)):
+        for i in range(max(1, (len(src) + PART_BYTES - 1) // PART_BYTES)):
+            yield i, src[i * PART_BYTES:(i + 1) * PART_BYTES]
+    else:
+        with open(src, "rb") as fh:
+            i = 0
+            while True:
+                chunk = fh.read(PART_BYTES)
+                if not chunk and i:
+                    break
+                yield i, chunk
+                if not chunk:
+                    break
+                i += 1
+
+
+def put_parts(name, src, msg):
+    parts = []
+    for i, chunk in _iter_parts(src):
+        part = f"{name}.p{i}"
+        old = gh("GET", part)
+        body = {"message": f"{msg} part {i}", "content": base64.b64encode(chunk).decode()}
+        if old:
+            body["sha"] = old["sha"]
+        res = gh("PUT", part, body)
+        parts.append({"name": part.rsplit("/", 1)[-1], "sha": res["content"]["sha"]})
+        del body, chunk
+    total = len(src) if isinstance(src, (bytes, bytearray)) else os.path.getsize(src)
+    man = json.dumps({"parts": parts, "bytes": total, "built": int(time.time())}).encode()
+    old_man = gh("GET", name + ".parts")
+    body = {"message": msg, "content": base64.b64encode(man).decode()}
+    if old_man:
+        body["sha"] = old_man["sha"]
+    gh("PUT", name + ".parts", body)
+    i = len(parts)
+    while True:
+        old = gh("GET", f"{name}.p{i}")
+        if not old:
+            break
+        gh("DELETE", f"{name}.p{i}", {"message": f"{msg} drop old part {i}", "sha": old["sha"]})
+        i += 1
+    return total, len(parts)
+
+
 def load(name):
+    man_meta = gh("GET", name + ".parts")
+    if man_meta:
+        man = json.loads(_raw(man_meta["git_url"]))
+        if man_meta["git_url"].startswith("file://"):
+            base = os.path.dirname(man_meta["git_url"][7:])
+            raw = b"".join(open(os.path.join(base, p["name"]), "rb").read() for p in man["parts"])
+        else:
+            raw = b"".join(_raw(f"https://api.github.com/repos/{REPO}/git/blobs/{p['sha']}") for p in man["parts"])
+        return json.loads(gzip.decompress(raw)), None
     meta = gh("GET", name)
     if not meta:
         return None, None
-    if meta["git_url"].startswith("file://"):
-        return json.loads(gzip.decompress(open(meta["git_url"][7:], "rb").read())), meta["sha"]
-    req = urllib.request.Request(meta["git_url"], headers={"Authorization": "Bearer " + os.environ["DATA_TOKEN"],
-                                                           "Accept": "application/vnd.github.raw", "User-Agent": "snap"})
-    raw = urllib.request.urlopen(req, timeout=300).read()
-    return json.loads(gzip.decompress(raw)), meta["sha"]
+    return json.loads(gzip.decompress(_raw(meta["git_url"]))), meta["sha"]
 
 
 def save(name, data, sha, msg):
     raw = gzip.compress(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode(), 9, mtime=0)
+    if len(raw) > PART_LIMIT:
+        put_parts(name, raw, msg)
+        return len(raw)
+    sha = sha or (gh("GET", name) or {}).get("sha")
     body = {"message": msg, "content": base64.b64encode(raw).decode()}
     if sha:
         body["sha"] = sha
@@ -559,13 +628,12 @@ def build_app_db(idx, snap):
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "httpx"], check=False, capture_output=True)
     subprocess.run([sys.executable, "manga_main_reader.py", "build", "index.json.gz", "snapshots.json.gz",
                     "manga_main.sqlite"], cwd=d, check=True)
-    raw = gzip.compress(open(os.path.join(d, "manga_main.sqlite"), "rb").read(), 9, mtime=0)
-    body = {"message": "manga_main: prebuilt SQLite", "content": base64.b64encode(raw).decode()}
-    sha = (gh("GET", "manga_main.sqlite.gz") or {}).get("sha")
-    if sha:
-        body["sha"] = sha
-    gh("PUT", "manga_main.sqlite.gz", body)
-    print(f"app SQLite: {len(raw) // 1024} KB")
+    gz_path = os.path.join(d, "manga_main.sqlite.gz")
+    with open(os.path.join(d, "manga_main.sqlite"), "rb") as src, gzip.GzipFile(gz_path, "wb", compresslevel=9, mtime=0) as dst:
+        while buf := src.read(1 << 20):
+            dst.write(buf)
+    nbytes, nparts = put_parts("manga_main.sqlite.gz", gz_path, "manga_main: prebuilt SQLite")
+    print(f"app SQLite: {nbytes // 1024} KB in {nparts} parts")
 
 
 GAP = 0.8
