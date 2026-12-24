@@ -1,6 +1,6 @@
 """Crawl the 视频 index (runs on GitHub Actions, never on Render).
 
-Keeps its state in handoff/video/video_state.json.gz in the private data repo:
+Keeps its state in handoff/video/video_state.json.gz.parts in the private data repo:
   items: {uid: {src,id,title,code,cover,duration,date,tags,actresses,maker,director,label,cat,chan,
                 views,likes,like_pct,h:[[day,views,likes]],js:{score,n},jh:[[day,n]],seen,first}}
   streams: {hanime_id: {q: url}} short-lived hanime MP4 urls (token ~11h, refreshed every run)
@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import httpx  # noqa: E402
 import video_reader as vr  # noqa: E402
-from video_index import code_of as norm_code  # noqa: E402
+from video_index import PackedRows, code_of as norm_code  # noqa: E402
 
 REPO = os.environ.get("DATA_REPO", "he5538847-star/mangaindex-data")
 PATH = "handoff/video/video_state.json.gz"         # crawler state (full catalog, cursors); the app never reads it
@@ -84,39 +84,49 @@ def _put_json_stream(url, headers, body):
     }, content=chunks(), timeout=300)
 
 
-def gh(method, body=None, path=None, raw_path=None):
+def _check(response):
+    if not response.is_success:
+        print("GitHub", response.status_code, response.text[:500], file=sys.stderr, flush=True)
+        response.raise_for_status()
+
+
+def gh(method, body=None, path=None):
     tok = os.environ["DATA_TOKEN"]
     h = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"}
-    url = f"https://api.github.com/repos/{REPO}/contents/{raw_path or path or PATH}"
-    if method == "GET" and path:
-        meta = httpx.get(url, headers=h, timeout=60)
-        return None, (meta.json().get("sha") if meta.status_code == 200 else None)
+    url = f"https://api.github.com/repos/{REPO}/contents/{path or PATH}"
     if method == "GET":
-        r = httpx.get(url, headers=h | {"Accept": "application/vnd.github.raw"}, timeout=120, follow_redirects=True)
         meta = httpx.get(url, headers=h, timeout=60)
-        sha = meta.json().get("sha") if meta.status_code == 200 else None
-        return (r.content if r.status_code == 200 else None), sha
+        if meta.status_code == 404:
+            return None, None
+        _check(meta)
+        return None, meta.json()["sha"]
+    if method == "DELETE":
+        _check(httpx.request(method, url, headers=h, json=body, timeout=60))
+        return
     # 12-03: GitHub often answers 409 (sha moved) or 502/504 on big PUTs; a failure here used to kill the run
     # after an hour of crawling. Retry with a fresh sha and backoff.
     for attempt in range(6):
         try:
             r = _put_json_stream(url, h, body)
         except httpx.HTTPError:
-            r = None
-        if r is not None and r.status_code < 300:
-            return r.json()
-        if r is not None and r.status_code not in (409, 422, 500, 502, 503, 504):
-            r.raise_for_status()
-        time.sleep(5 * (attempt + 1))
-        meta = httpx.get(url, headers=h, timeout=60)
-        if meta.status_code == 200:
-            body = dict(body, sha=meta.json().get("sha"))
+            if attempt == 5:
+                raise
         else:
-            body = {k: v for k, v in body.items() if k != "sha"}
-    r.raise_for_status() if r is not None else None
-    raise RuntimeError("PUT failed after retries")
+            if r.is_success:
+                return r.json()
+            if attempt == 5 or r.status_code not in (409, 500, 502, 503, 504):
+                _check(r)
+            print("GitHub", r.status_code, r.text[:500], file=sys.stderr, flush=True)
+        time.sleep(5 * (attempt + 1))
+        _, sha = gh("GET", path=path)
+        body = dict(body)
+        if sha:
+            body["sha"] = sha
+        else:
+            body.pop("sha", None)
 
 
+DB_PATH = "handoff/video/video.sqlite.gz"
 PART_BYTES = 8 << 20    # Bound base64 + HTTP JSON copies as well as Contents API payload size.
 
 
@@ -144,101 +154,124 @@ def artifact_parts(artifact):
                 i += 1
 
 
-def put_parts(gz, msg):
-    """Upload the db as DB_PATH.p0, .p1 ... then DB_PATH.parts (the app downloads all parts once the manifest
-    changes, so a half-finished upload is never read). Old extra parts are deleted afterwards."""
+def put_parts(gz, msg, path=DB_PATH):
+    """Publish immutable blob SHAs in the manifest only after all parts succeed."""
     parts = []
     for i, chunk in artifact_parts(gz):
-        name = f"{DB_PATH}.p{i}"
+        name = f"{path}.p{i}"
         _, osha = gh("GET", path=name)
         body = {"message": f"{msg} part {i}", "content": base64.b64encode(chunk).decode()}
         if osha:
             body["sha"] = osha
         parts.append({"name": name.rsplit("/", 1)[1], "sha": gh("PUT", body, path=name)["content"]["sha"]})
-        del body
+        del body, chunk
         _release_memory()
     man = json.dumps({"parts": parts, "bytes": artifact_size(gz), "built": int(time.time())}).encode()
-    _, msha = gh("GET", path=DB_PATH + ".parts")
+    _, msha = gh("GET", path=path + ".parts")
     body = {"message": msg, "content": base64.b64encode(man).decode()}
     if msha:
         body["sha"] = msha
-    gh("PUT", body, path=DB_PATH + ".parts")
-    for i in range(len(parts), len(parts) + 20):
-        _, osha = gh("GET", path=f"{DB_PATH}.p{i}")
+    gh("PUT", body, path=path + ".parts")
+    i = len(parts)
+    while True:
+        name = f"{path}.p{i}"
+        _, osha = gh("GET", path=name)
         if not osha:
             break
-        tok = os.environ["DATA_TOKEN"]
-        httpx.request("DELETE", f"https://api.github.com/repos/{REPO}/contents/{DB_PATH}.p{i}", timeout=60,
-                      headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"},
-                      json={"message": "drop old db part", "sha": osha})
+        gh("DELETE", {"message": f"{msg} drop old part {i}", "sha": osha}, path=name)
+        i += 1
 
 
-def _load_state(file):
+def _load_state(file, *, rows_factory=dict):
     import ijson
-    # Match json.loads' shared field-name storage: ijson otherwise allocates
-    # every key again for every catalog row (hundreds of MiB at this scale).
-    keys, values = {}, {}
-    shared_fields = {"src", "tags", "actresses", "maker", "director", "label", "cat", "chan", "date"}
-    def compact(value):
-        if isinstance(value, str) and len(value) <= 96:
-            if len(values) < 65536:
-                return values.setdefault(value, value)
-            return values.get(value, value)
-        return value
-    class SharedKeys(dict):
-        __slots__ = ()
-        def __setitem__(self, key, value):
-            key = keys.setdefault(key, key) if len(keys) < 1024 else keys.get(key, key)
-            super().__setitem__(key, compact(value) if key in shared_fields else value)
+    # Extract one complete row at a time, including histories and unknown fields.
+    # Build only the much smaller top-level metadata in parallel.
+    metadata = ijson.common.ObjectBuilder()
+
+    def events(unpacked):
+        in_items = False
+        for prefix, event, value in ijson.parse(unpacked, use_float=True):
+            if prefix == "" and event == "map_key" and value == "items":
+                in_items = True
+            elif in_items:
+                if prefix == "items" and event not in ("start_map", "map_key", "end_map"):
+                    raise ValueError("expected video state items object")
+                yield prefix, event, value
+                if prefix == "items" and event == "end_map":
+                    in_items = False
+            else:
+                metadata.event(event, value)
+
+    rows = rows_factory()
     with gzip.GzipFile(fileobj=file, mode="rb") as unpacked:
-        data = next(ijson.items(unpacked, "", use_float=True, map_type=SharedKeys))
-    # ijson attaches arrays before filling them. Share their immutable strings
-    # only AFTER parsing is complete, retaining the actual list and all values.
-    history_ints = {}
-    def small_int(value):
-        if isinstance(value, int):
-            if len(history_ints) < 65536:
-                return history_ints.setdefault(value, value)
-            return history_ints.get(value, value)
-        return value
-    for row in data.get("items", {}).values():
-        for history in ("h", "jh", "fh"):
-            if isinstance(row.get(history), list):
-                row[history] = [tuple(small_int(v) for v in point) for point in row[history]]
-        for field in ("tags", "actresses", "chan"):
-            array = row.get(field)
-            if isinstance(array, list):
-                for i, value in enumerate(array):
-                    array[i] = compact(value)
-    values.clear()
+        for uid, row in ijson.kvitems(events(unpacked), "items"):
+            rows[uid] = row
+    data = metadata.value
+    data["items"] = rows
     return data
+
+
+def _download(client, url, file, *, optional=False):
+    with client.stream("GET", url) as response:
+        if optional and response.status_code == 404:
+            return False
+        if not response.is_success:
+            response.read()
+            _check(response)
+        for chunk in response.iter_bytes(1 << 20):
+            file.write(chunk)
+    return True
 
 
 def load():
     if not os.environ.get("DATA_TOKEN"):
         seed = os.environ.get("SEED")
         if not seed:
-            return {"items": {}, "streams": {}}, None
+            return {"items": PackedRows(), "streams": {}}, None
         with open(seed, "rb") as file:
-            return _load_state(file), None
+            return _load_state(file, rows_factory=PackedRows), None
     import tempfile
     headers = {"Authorization": "Bearer " + os.environ["DATA_TOKEN"], "Accept": "application/vnd.github.raw"}
-    root = f"https://api.github.com/repos/{REPO}/contents/"
-    with httpx.Client(headers=headers, timeout=120, follow_redirects=True) as client:
-        metadata = client.get(root + PATH, headers={"Accept": "application/vnd.github+json"})
-        sha = metadata.json().get("sha") if metadata.status_code == 200 else None
-        for path in (PATH, LEGACY):
-            with client.stream("GET", root + path) as response, tempfile.TemporaryFile() as file:
-                if response.status_code != 200:
-                    continue
-                for chunk in response.iter_bytes(1 << 20):
-                    file.write(chunk)
-                file.seek(0)
-                if file.read(2) != b"\x1f\x8b":
-                    continue
-                file.seek(0)
-                return _load_state(file), sha
-    return {"items": {}, "streams": {}}, sha
+    root = f"https://api.github.com/repos/{REPO}/"
+    with httpx.Client(headers=headers, timeout=120, follow_redirects=True) as client, tempfile.TemporaryFile() as file:
+        manifest = client.get(root + "contents/" + PATH + ".parts")
+        if manifest.status_code != 404:
+            _check(manifest)
+            data = manifest.json()
+            for part in data["parts"]:
+                # A failed subsequent upload can already have overwritten .p0.
+                _download(client, root + "git/blobs/" + part["sha"], file)
+            if not file.tell() or file.tell() != data["bytes"]:
+                raise ValueError("incomplete video state")
+        else:
+            for path in (PATH, LEGACY):
+                if _download(client, root + "contents/" + path, file, optional=True):
+                    break
+            else:
+                return {"items": PackedRows(), "streams": {}}, None
+        file.seek(0)
+        return _load_state(file, rows_factory=PackedRows), None
+
+
+def save_state(packed, items, metadata):
+    import shutil
+    # Reuse the already encoded JSON, avoiding a decode/encode pass over histories.
+    with gzip.open(packed, "wb", compresslevel=6) as writer:
+        writer.write(b'{"items":{')
+        for i, (uid, raw) in enumerate(items.json_items()):
+            if i:
+                writer.write(b",")
+            writer.write(json.dumps(uid, ensure_ascii=False).encode() + b":")
+            writer.write(raw)
+        writer.write(b"}")
+        for key, value in metadata.items():
+            writer.write(b"," + json.dumps(key).encode() + b":")
+            writer.write(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+        writer.write(b"}")
+    if os.environ.get("DATA_TOKEN"):
+        put_parts(packed, "video index", PATH)
+    else:
+        shutil.copyfile(packed, os.environ.get("OUT", "/tmp/video_index.json.gz"))
 
 
 def snap(x):
@@ -265,7 +298,7 @@ def _unq(v):
     return unquote(v) if isinstance(v, str) and "%" in v else v
 
 
-def upsert(items, it, chan):
+def upsert(items, it, chan, ext=None, page=None, rank=None):
     uid = f"{it['src']}:{it['id']}"
     x = items.get(uid) or {"first": TODAY}
     for k in ("src", "id", "title", "cover", "duration", "date", "author", "maker"):
@@ -293,6 +326,8 @@ def upsert(items, it, chan):
         if c:
             x["code"] = c
     x["seen"] = TODAY
+    if ext:
+        ext(x, page, rank)
     items[uid] = x
     return x
 
@@ -398,7 +433,7 @@ class CatalogBudget:
     def __init__(self, items):
         import video_index as vi
         self.vi, self.codes, self.titles, self.count = vi, set(), {}, 0
-        for x in sorted(items.values(), key=lambda x: self.priority.get(x["src"], 9)):
+        for x in items.values():  # add() handles a higher-priority alias arriving later
             self.add(x)
 
     def add(self, x):
@@ -470,9 +505,7 @@ def crawl_lists(items, cursors):
                     budget.add(dict(it, chan=sorted(set(it.get("chan") or []) | {ch["id"]})))
                     new += 1
                     per_src[it["src"]] = per_src.get(it["src"], 0) + 1
-                x = upsert(items, it, ch)
-                if ext:
-                    ext(x, p, rank)
+                upsert(items, it, ch, ext, p, rank)
             bump(key.split(":")[0], len(got))
             if new:
                 c["last_new_item"] = int(time.time())
@@ -564,24 +597,29 @@ def _apply_detail(x, d, streams):
     bump("detail")
 
 
-def details(items, streams):
+def details(items, streams, only_src=None):
     """One worker per source (the per-host throttle keeps each site at ~1 req/s), all sources in parallel.
     Tags come from detail pages, so every item gets one; re-check every 30 days for new tags/counters."""
     import concurrent.futures as cf
     cap = int(os.environ.get("DETAIL_CAP", "5000"))  # per source per run
     by = {}
-    for x in items.values():
+    for uid, x in items.items():
+        if only_src and x["src"] != only_src:
+            continue
         if x["src"] in ("missav", "hanime", "kanav", "mrds", "cg51", "pinse", "xsj") and not x.get("banned") \
                 and ((not x.get("tags") and x.get("tag_checked", 0) < TODAY - 7) or not x.get("dt") or x["dt"] < TODAY - 30 or not x.get("description_checked")
                      or (x["src"] == "missav" and not x.get("localized_detail_checked"))) \
                 and (not x.get("detail_retry") or x["detail_retry"] <= TODAY):
-            by.setdefault(x["src"], []).append(x)
+            priority = (bool(x.get("tags")), bool(x.get("tag_checked")), bool(x.get("desc")), bool(x.get("dt")),
+                        bool(x.get("description_checked")) and (x["src"] != "missav" or bool(x.get("localized_detail_checked"))),
+                        x.get("detail_retry", 0), -(x.get("views") or 0))
+            by.setdefault(x["src"], []).append((priority, uid))
 
     def work(src, todo):
-        todo.sort(key=lambda x: (bool(x.get("tags")), bool(x.get("tag_checked")), bool(x.get("desc")), bool(x.get("dt")), bool(x.get("description_checked")) and (src != "missav" or bool(x.get("localized_detail_checked"))),
-                                 x.get("detail_retry", 0), -(x.get("views") or 0)))
+        todo.sort(key=lambda pair: pair[0])
         fails = 0
-        for x in todo[:cap]:
+        for _, uid in todo[:cap]:
+            x = items[uid]
             if over(.72) or fails >= 15:
                 if fails >= 15:
                     bump(f"detail_blocked:{src}")
@@ -594,6 +632,7 @@ def details(items, streams):
                 source_observations.setdefault(src, {})["last_error"] = dict(error, stage="detail")
                 attempts = x["detail_attempts"] = min(5, x.get("detail_attempts", 0) + 1)
                 x["detail_retry"] = TODAY + min(14, 2 ** (attempts - 1))
+                items[uid] = x
                 fails += 1
                 continue
             fails = 0
@@ -605,6 +644,7 @@ def details(items, streams):
             if src == "missav":
                 x["localized_detail_checked"] = True
             _apply_detail(x, d, streams)
+            items[uid] = x
     with cf.ThreadPoolExecutor(max_workers=len(by) or 1) as ex:
         list(ex.map(lambda kv: work(*kv), by.items()))
 
@@ -627,7 +667,7 @@ def hanime_streams(items, streams, until=.8):
     """refresh MP4 tokens of the most-watched / newest hanime titles (token lives ~11h)."""
     cap = int(os.environ.get("STREAM_CAP", "3000"))
     now = time.time()
-    hs = [x for x in items.values() if x["src"] == "hanime" and not x.get("banned")]
+    hs = [{"id": x["id"], "views": x.get("views")} for x in items.values() if x["src"] == "hanime" and not x.get("banned")]
     hs.sort(key=lambda x: -(x.get("views") or 0))
     new = sorted(hs, key=lambda x: -int(x["id"]))[:80]
     want = list({x["id"]: x for x in hs[:cap] + new}.values())
@@ -659,13 +699,13 @@ JAVDB = os.environ.get("JAVDB_HOST", "https://javdb.com")
 def javdb(items):
     cap = int(os.environ.get("JAVDB_CAP", "600"))
     codes = {}
-    for x in items.values():
+    for uid, x in items.items():
         if x.get("code") and not x.get("banned"):
-            codes.setdefault(x["code"], []).append(x)
+            codes.setdefault(x["code"], []).append(uid)
     def stale(xs):
-        j = xs[0].get("js") or {}
+        j = items[xs[0]].get("js") or {}
         return TODAY - (j.get("d") or 0)
-    order = sorted(codes, key=lambda c: (-min(stale(codes[c]), 30), -max(x.get("views") or 0 for x in codes[c])))
+    order = sorted(codes, key=lambda c: (-min(stale(codes[c]), 30), -max(items[uid].get("views") or 0 for uid in codes[c])))
     done, fails = 0, 0
     for c in order:
         if fails >= 6:  # blocked (403/Cloudflare) this run: stop, FANZA still runs
@@ -694,12 +734,14 @@ def javdb(items):
                     hit["u"] = v.group(1)
                 break
         rec = (hit or {"score": None, "n": 0}) | {"d": TODAY, "m": bool(hit)}
-        for x in codes[c]:
+        for uid in codes[c]:
+            x = items[uid]
             x["js"] = rec
             if hit and hit.get("n"):
                 jh = [p for p in x.get("jh") or [] if p[0] >= TODAY - 400 and p[0] != TODAY]
                 jh.append([TODAY, hit["n"]])
                 x["jh"] = jh
+            items[uid] = x
         bump("javdb_hit" if hit else "javdb_miss")
 
 
@@ -729,24 +771,28 @@ def fanza(items):
     A cid only counts when FANZA has a content for it (high-confidence match)."""
     cap = int(os.environ.get("FANZA_CAP", "1200"))
     codes = {}
-    for x in items.values():
+    for uid, x in items.items():
         if x.get("code") and not x.get("banned") and x["src"] in ("missav", "kanav") and not x["code"].startswith("FC2"):
-            codes.setdefault(x["code"], []).append(x)
-    order = sorted(codes, key=lambda c: (TODAY - ((codes[c][0].get("fz") or {}).get("d") or 0) < 7
-                                         and not ((codes[c][0].get("fz") or {}).get("m") and "g" not in codes[c][0]["fz"]),
-                                         -max(x.get("views") or 0 for x in codes[c]) - ((codes[c][0].get("js") or {}).get("n") or 0)))
+            codes.setdefault(x["code"], []).append(uid)
+    def priority(c):
+        first = items[codes[c][0]]
+        fz = first.get("fz") or {}
+        return (TODAY - (fz.get("d") or 0) < 7 and not (fz.get("m") and "g" not in fz),
+                -max(items[uid].get("views") or 0 for uid in codes[c]) - ((first.get("js") or {}).get("n") or 0))
+    order = sorted(codes, key=priority)
     done = 0
     for c in order:
         if done >= cap or left() < 60:
             break
-        f0 = codes[c][0].get("fz") or {}
+        rows = [items[uid] for uid in codes[c]]
+        f0 = rows[0].get("fz") or {}
         if TODAY - (f0.get("d") or 0) < 7 and not (f0.get("m") and "g" not in f0):  # backfill genres once
             break
         done += 1
-        known = (codes[c][0].get("fz") or {}).get("cid")
+        known = f0.get("cid")
         rec = {"d": TODAY, "m": False}
-        jp = next((x.get("jp_title") for x in codes[c] if x.get("jp_title")), "")
-        acts = {a for x in codes[c] for a in x.get("actresses") or []}
+        jp = next((x.get("jp_title") for x in rows if x.get("jp_title")), "")
+        acts = {a for x in rows for a in x.get("actresses") or []}
         for tpl, cid in ([(None, known)] if known else fanza_ids(c)):
             time.sleep(float(os.environ.get("FANZA_GAP", "0.4")))
             try:
@@ -772,16 +818,14 @@ def fanza(items):
                        "a": [a["name"] for a in pc.get("actresses") or [] if a.get("name")][:8],
                        "mk": (pc.get("maker") or {}).get("name") or ""}
                 break
-        for x in codes[c]:
+        for uid, x in zip(codes[c], rows):
             x["fz"] = rec
             if rec.get("n"):
                 fh = [p for p in x.get("fh") or [] if p[0] >= TODAY - 400 and p[0] != TODAY]
                 fh.append([TODAY, rec["n"]])
                 x["fh"] = fh
+            items[uid] = x
         bump("fanza_hit" if rec["m"] else "fanza_miss")
-
-
-DB_PATH = "handoff/video/video.sqlite.gz"
 
 
 def _release_memory():
@@ -861,8 +905,8 @@ def main():
     mode = os.environ.get("VIDEO_CRAWL_MODE", "")
     if mode not in ("", "missav-details"):
         raise ValueError("unknown VIDEO_CRAWL_MODE")
-    data, sha = load()
-    items, streams = data.get("items", {}), data.get("streams", {})
+    data, _ = load()
+    items, streams = data.pop("items", PackedRows()), data.get("streams", {})
     log_memory("loaded")
     source_observations.clear()
     source_observations.update(data.get("source_diagnostics") or {})
@@ -882,7 +926,8 @@ def main():
     if mode != "missav-details":
         crawl_lists(items, cursors)
     log_memory("lists")
-    details({k: x for k, x in items.items() if x["src"] == "missav"} if mode == "missav-details" else items, streams)
+    vr._cache.clear()
+    details(items, streams, only_src="missav" if mode == "missav-details" else None)
     log_memory("details")
     if play:
         hanime_streams(items, streams, .8)
@@ -891,11 +936,13 @@ def main():
     if mode != "missav-details":
         javdb(items)
         fanza(items)
-    for x in items.values():
-        snap(x)
-    # catalog items are walked once, so "unseen" no longer means gone; banned ones are dropped
-    for k in [k for k, x in items.items() if x.get("banned")]:
-        items.pop(k)
+    for uid in list(items):
+        x = items[uid]
+        if x.get("banned"):
+            del items[uid]
+        elif x.get("views") or x.get("likes") or x.get("h"):
+            snap(x)
+            items[uid] = x
     # Parsed list/detail caches are no longer used after crawling. Release
     # them before state serialization, rather than carrying them into uploads.
     vr._cache.clear()
@@ -907,19 +954,10 @@ def main():
     import shutil
     with tempfile.TemporaryDirectory(prefix="video-state-") as state_work:
         packed = Path(state_work) / "state.json.gz"
-        with gzip.open(packed, "wb") as writer:
-            encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
-            state = {"items": items, "streams": streams, "fanza_pat": FANZA_PAT, "cursors": cursors, "source_diagnostics": source_observations, "built": int(time.time())}
-            for chunk in encoder.iterencode(state):
-                writer.write(chunk.encode())
+        data.update(streams=streams, fanza_pat=FANZA_PAT, cursors=cursors,
+                    source_diagnostics=source_observations, built=int(time.time()))
+        save_state(packed, items, data)
         print("items", len(items), "streams", len(streams), json.dumps(stats, sort_keys=True), flush=True)
-        if os.environ.get("DATA_TOKEN"):
-            body = {"message": "video index", "content": packed}
-            if sha:
-                body["sha"] = sha
-            gh("PUT", body)
-        else:
-            shutil.copyfile(packed, os.environ.get("OUT", "/tmp/video_index.json.gz"))
     _release_memory()
     status = crawl_status(items, cursors)
     log_memory("before_build")

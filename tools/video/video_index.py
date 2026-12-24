@@ -21,6 +21,8 @@ import re
 import threading
 import time
 import unicodedata
+import zlib
+from collections.abc import MutableMapping
 from pathlib import Path
 
 import httpx
@@ -333,9 +335,48 @@ def title_key(x):
     return k if len(k) >= 8 else ""
 
 
+class PackedRows(MutableMapping):
+    """Ordered crawler catalog. Reads are detached, so write edited rows back by key."""
+    def __init__(self):
+        self._rows = {}
+
+    def __getitem__(self, uid):
+        return json.loads(zlib.decompress(self._rows[uid]))
+
+    def __setitem__(self, uid, row):
+        raw = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()
+        self._rows[uid] = zlib.compress(raw, 1)
+
+    def json_items(self):
+        for uid, packed in self._rows.items():
+            yield uid, zlib.decompress(packed)
+
+    def __delitem__(self, uid):
+        del self._rows[uid]
+
+    def __contains__(self, uid):
+        return uid in self._rows
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def __len__(self):
+        return len(self._rows)
+
+    def clear(self):
+        self._rows.clear()
+
+
 def prepare(raw_items, *, copy_rows=True, search_fields=True, compact=False):
-    rows = []
-    for uid, x in raw_items.items():
+    # Stable source order, sorting only keys. A consuming build transfers one
+    # row at a time into the packed output, including any merged aliases.
+    pri = {"missav": 0, "kanav": 1, "xsj": 2, "mrds": 3, "cg51": 4, "pinse": 5, "hanime": 6}
+    by_code, by_title = {}, {}
+    consume = compact and not copy_rows and not search_fields
+    out = PackedRows() if consume else {}
+    order = sorted(raw_items, key=lambda uid: pri.get(raw_items[uid].get("src", uid.split(":", 1)[0]), 9))
+    for uid in order:
+        x = raw_items.pop(uid) if consume else raw_items[uid]
         x = dict(x) if copy_rows else x
         x["uid"] = uid
         x.setdefault("src", uid.split(":", 1)[0])
@@ -361,26 +402,24 @@ def prepare(raw_items, *, copy_rows=True, search_fields=True, compact=False):
                          and any(c in ("kanav-1", "kanav-2", "kanav-3") for c in x.get("chan") or [])):
             code = code_of(x.get("title"))
         x["code"] = code
-        rows.append(x)
-    # dedupe by 番号: missav card wins (richest metadata), others become alts
-    pri = {"missav": 0, "kanav": 1, "xsj": 2, "mrds": 3, "cg51": 4, "pinse": 5, "hanime": 6}
-    by_code, by_title, out = {}, {}, []
-    for x in sorted(rows, key=lambda r: pri.get(r["src"], 9)):
-        c = x.get("code")
-        tk = title_key(x)
-        p = by_code.get(c) if c else by_title.get(tk) if tk else None
-        if p is not None and (c or p["src"] != x["src"]):
+        tk = title_key(x) if not code else None
+        parent = by_code.get(code) if code else by_title.get(tk) if tk else None
+        p = out[parent] if parent is not None else None
+        if p is not None and (code or p["src"] != x["src"]):
             p.setdefault("_alt_rows", []).append(x)
             p["tags"] = list(dict.fromkeys(p["tags"] + x["tags"]))
             p["chan"] = sorted(set(p.get("chan") or []) | set(x.get("chan") or []))
             if not p.get("actresses") and x.get("actresses"):
                 p["actresses"] = x["actresses"]
+            out[parent] = p
             continue
-        if c:
-            by_code[c] = x
+        if code:
+            by_code[code] = uid
         elif tk:
-            by_title.setdefault(tk, x)
-        out.append(x)
+            by_title.setdefault(tk, uid)
+        out[uid] = x
+    del by_code, by_title, order
+    out = out.values() if consume else list(out.values())
     if search_fields:
         for x in out:
             _relevance_fields(x)

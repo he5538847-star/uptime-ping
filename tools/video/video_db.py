@@ -186,20 +186,6 @@ def _inferred_tags(rows):
 
 
 def _build(raw_items, path, built, now, today, *, consume=False):
-    if consume:
-        # The source snapshot is already persisted. Discard rows rejected by
-        # the EXISTING prepare() predicate before allocating normalized rows.
-        # This changes allocation order only, never the content policy.
-        for uid in list(raw_items):
-            row = raw_items[uid]
-            probe = row if row.get("src") else dict(row, src=uid.split(":", 1)[0])
-            if not vi.allowed(probe):
-                del raw_items[uid]
-        import gc, ctypes
-        gc.collect()
-        trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
-        if trim is not None:
-            trim(0)
     xs = vi.prepare(raw_items, copy_rows=not consume, search_fields=False, compact=consume)
     history_ready = any(len(x.get("h") or []) > 1 for x in xs)
     if consume:
@@ -252,12 +238,12 @@ def _build(raw_items, path, built, now, today, *, consume=False):
             x.pop(key, None)
         if len(vrows) >= 500:
             _flush(con, vrows, frows, mrows, arows)
-        if consume:
-            xs[rid - 1] = None
+    count = len(xs)
+    del xs
     _flush(con, vrows, frows, mrows, arows)
     con.executescript(INDEXES)
     con.execute("INSERT INTO video_fts(video_fts) VALUES('optimize')")
-    meta = {"built": built or now, "today": today, "bias": vi._BIAS, "xt": vi._XT, "count": len(xs),
+    meta = {"built": built or now, "today": today, "bias": vi._BIAS, "xt": vi._XT, "count": count,
             "description_fts": True, "video_lookup": True, "inferred_tags": True, "history_ready": history_ready}
     con.executemany("INSERT INTO meta VALUES(?,?)", [(k, _j(v)) for k, v in meta.items()])
     con.commit()
@@ -265,7 +251,7 @@ def _build(raw_items, path, built, now, today, *, consume=False):
     con.commit()
     con.execute("VACUUM")
     con.close()
-    return {"items": len(xs), "bytes": path.stat().st_size}
+    return {"items": count, "bytes": path.stat().st_size}
 
 
 def _flush(con, vrows, frows, mrows, arows):
