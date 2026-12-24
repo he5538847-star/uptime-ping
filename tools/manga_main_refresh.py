@@ -8,6 +8,8 @@ Logs counts only (this repo is public). env: DATA_TOKEN, DATA_REPO, COPY_HOST.
 """
 import argparse, base64, datetime as dt, gzip, json, os, re, sys, time
 import urllib.request, urllib.error, urllib.parse
+import shutil, tempfile
+from pathlib import Path
 
 REPO = os.environ.get("DATA_REPO", "he5538847-star/mangaindex-data")
 BASE = "handoff/manga_main/"
@@ -36,7 +38,7 @@ def gh(method, path, body=None):
             if os.path.exists(f):
                 os.remove(f)
             return {}
-        open(f, "wb").write(base64.b64decode(body["content"]))
+        Path(f).write_bytes(base64.b64decode(body["content"]))
         return {"content": {"sha": "x"}}
     req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/contents/{BASE}{path}", method=method,
                                  data=json.dumps(body).encode() if body else None,
@@ -57,12 +59,12 @@ def gh(method, path, body=None):
         time.sleep(10 * (attempt + 1))
 
 
-def _raw(url):
+def _open_raw(url):
     if url.startswith("file://"):
-        return open(url[7:], "rb").read()
+        return open(url[7:], "rb")
     req = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["DATA_TOKEN"],
                                                "Accept": "application/vnd.github.raw", "User-Agent": "snap"})
-    return urllib.request.urlopen(req, timeout=300).read()
+    return urllib.request.urlopen(req, timeout=300)
 
 
 def _iter_parts(src):
@@ -110,33 +112,66 @@ def put_parts(name, src, msg):
     return total, len(parts)
 
 
-def load(name):
-    man_meta = gh("GET", name + ".parts")
-    if man_meta:
-        man = json.loads(_raw(man_meta["git_url"]))
-        if man_meta["git_url"].startswith("file://"):
-            base = os.path.dirname(man_meta["git_url"][7:])
-            raw = b"".join(open(os.path.join(base, p["name"]), "rb").read() for p in man["parts"])
-        else:
-            raw = b"".join(_raw(f"https://api.github.com/repos/{REPO}/git/blobs/{p['sha']}") for p in man["parts"])
-        return json.loads(gzip.decompress(raw)), None
+def download(name, path):
+    """Spool compressed data once. Build-only runs need no Python catalog at all."""
+    manifest = gh("GET", name + ".parts")
+    if manifest:
+        url = manifest["git_url"]
+        with _open_raw(url) as source:
+            man = json.load(source)
+        with path.open("wb") as dest:
+            for part in man["parts"]:
+                part_url = (os.path.join(os.path.dirname(url), part["name"]) if url.startswith("file://")
+                            else f"https://api.github.com/repos/{REPO}/git/blobs/{part['sha']}")
+                with _open_raw(part_url) as source:
+                    shutil.copyfileobj(source, dest, 1 << 20)
+            if dest.tell() != man["bytes"]:
+                raise ValueError(f"incomplete {name}")
+        return None
     meta = gh("GET", name)
-    if not meta:
+    if meta:
+        with _open_raw(meta["git_url"]) as source, path.open("wb") as dest:
+            shutil.copyfileobj(source, dest, 1 << 20)
+        return meta["sha"]
+    return None
+
+
+def load(name, path):
+    sha = download(name, path)
+    if not path.exists():
         return None, None
-    return json.loads(gzip.decompress(_raw(meta["git_url"]))), meta["sha"]
+    with gzip.open(path, "rb") as source:
+        try:
+            import ijson
+        except ImportError:  # standalone runs without the video crawler's dependencies
+            return json.load(source), sha
+        keys = {}
+        class SharedKeys(dict):
+            __slots__ = ()
+            def __setitem__(self, key, value):
+                key = keys.setdefault(key, key) if len(keys) < 256 else keys.get(key, key)
+                super().__setitem__(key, value)
+        return next(ijson.items(source, "", use_float=True, map_type=SharedKeys)), sha
 
 
-def save(name, data, sha, msg):
-    raw = gzip.compress(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode(), 9, mtime=0)
-    if len(raw) > PART_LIMIT:
-        put_parts(name, raw, msg)
-        return len(raw)
-    sha = sha or (gh("GET", name) or {}).get("sha")
-    body = {"message": msg, "content": base64.b64encode(raw).decode()}
-    if sha:
-        body["sha"] = sha
-    gh("PUT", name, body)
-    return len(raw)
+def write_gzip(path, data):
+    import io
+    with gzip.GzipFile(path, "wb", mtime=0) as gz, io.TextIOWrapper(gz, encoding="utf-8") as writer:
+        json.dump(data, writer, ensure_ascii=False, separators=(",", ":"))
+
+
+def upload(name, path, sha, msg):
+    size = path.stat().st_size
+    # Once a manifest exists, readers will prefer it even if the file shrinks.
+    if size > PART_LIMIT or gh("GET", name + ".parts"):
+        put_parts(name, path, msg)
+    else:
+        sha = sha or (gh("GET", name) or {}).get("sha")
+        body = {"message": msg, "content": base64.b64encode(path.read_bytes()).decode()}
+        if sha:
+            body["sha"] = sha
+        gh("PUT", name, body)
+    return size
 
 
 # ---------------------------------------------------------------- http
@@ -216,8 +251,8 @@ def author_keys(names):
 # ---------------------------------------------------------------- 拷贝 sweeps
 def sweep(params, limit_items, min_pop, budget_s):
     """Listing pages ordered by 人气 until limit / popularity floor / time budget."""
-    out, offset, t0 = [], 0, time.time()
-    while len(out) < limit_items and time.time() - t0 < budget_s:
+    count, offset, t0 = 0, 0, time.time()
+    while count < limit_items and time.time() - t0 < budget_s:
         r = copy("comics", limit=50, offset=offset, ordering="-popular", **params)
         if r is None:
             r = copy("comics", limit=50, offset=offset, ordering="-popular", **params)
@@ -226,11 +261,11 @@ def sweep(params, limit_items, min_pop, budget_s):
         page = r.get("list") or []
         if not page:
             break
-        out += page
+        yield from page
+        count += len(page)
         offset += 50
         if offset >= r.get("total", 0) or (page[-1].get("popular") or 0) < min_pop:
             break
-    return out
 
 
 def names(xs):
@@ -370,42 +405,32 @@ def day_no(d):
     return (d - dt.date(1970, 1, 1)).days
 
 
-def decode_rows(snap):
-    days = snap.get("days") or []
-    rows = {}
-    for pw, enc in (snap.get("rows") or {}).items():
-        if isinstance(enc, str):   # compact form: "v0,d1,,d3" (empty = no point that day)
-            enc = [int(v) if v else None for v in enc.split(",")]
-        vals, last = [], None
-        for v in enc:
-            if v is None:
-                vals.append(None)
-                continue
-            last = v if last is None else last + v
-            vals.append(last)
-        vals += [None] * (len(days) - len(vals))
-        rows[pw] = vals
-    return days, rows
+def decode_row(enc, length):
+    if isinstance(enc, str):
+        enc = (int(v) if v else None for v in enc.split(","))
+    vals, last = [], None
+    for v in enc:
+        if v is None:
+            vals.append(None)
+            continue
+        last = v if last is None else last + v
+        vals.append(last)
+    vals += [None] * (length - len(vals))
+    return vals
 
 
-def encode_rows(days, rows):
-    out = {}
-    for pw, vals in rows.items():
-        enc, last = [], None
-        for v in vals:
-            if v is None:
-                enc.append(None)
-            else:
-                enc.append(v if last is None else v - last)
-                last = v
-        while enc and enc[-1] is None:
-            enc.pop()
-        if any(v is not None for v in enc):
-            out[pw] = ",".join("" if v is None else str(v) for v in enc)
-    return {"days": days, "rows": out}
+def encode_row(vals):
+    enc, last = [], None
+    for v in vals:
+        if v is None:
+            enc.append("")
+        else:
+            enc.append(str(v if last is None else v - last))
+            last = v
+    return ",".join(enc).rstrip(",")
 
 
-def thin(days, rows, now):
+def kept_columns(days, now):
     keep = []
     seen_weeks = set()
     for i in range(len(days) - 1, -1, -1):
@@ -418,8 +443,7 @@ def thin(days, rows, now):
                 continue
             seen_weeks.add(wk)
         keep.append(i)
-    keep.sort()
-    return [days[i] for i in keep], {pw: [v[i] for i in keep] for pw, v in rows.items()}
+    return sorted(keep)
 
 
 def window_deltas(days, vals, now):
@@ -450,13 +474,36 @@ def main():
     ap.add_argument("--skip-themes", action="store_true")
     a = ap.parse_args()
     GAP = a.gap
-    T2S.update(json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "t2s.json"), encoding="utf8")))
+    with Path(__file__).with_name("t2s.json").open(encoding="utf8") as source:
+        T2S.update(json.load(source))
     started = time.time()
+    with tempfile.TemporaryDirectory(prefix="mmb_") as directory:
+        work = Path(directory)
+        count, rated, days, date, files = refresh(a, work)
+        # refresh() has returned. Neither uploads nor the builder subprocess
+        # overlap the in-memory state, snapshot rows or full index.
+        release_memory()
+        size = sum(upload(name, path, sha, f"manga_main {label} {date}") for name, path, sha, label in files)
+        release_memory()
+        build_app_db(work)
+    print(f"saved: {count} works, {rated} with 全网评分, {days} snapshot days, "
+          f"{size // 1024} KB, {int(time.time() - started)} s")
+
+
+def release_memory():
+    import ctypes, gc
+    gc.collect()
+    trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+    if trim is not None:
+        trim(0)
+
+
+def refresh(a, work):
     now_d = today()
     now = day_no(now_d)
-    state, state_sha = load("state.json.gz")
+    state_path, snap_path, idx_path = (work / name for name in ("state.json.gz", "snapshots.json.gz", "index.json.gz"))
+    state, state_sha = load("state.json.gz", state_path)
     state = state or {"works": {}}
-    snap, snap_sha = load("snapshots.json.gz")
     idx_sha = (gh("GET", "index_full_hold.json.gz") or {}).get("sha")
     works = state["works"]
 
@@ -488,12 +535,14 @@ def main():
             tagmap = {}
             floor = min(works[p]["p"] for p in seen)
             for pw_t, name in themes:
+                tag = pw_t if pw_t in DROP_THEMES else t2s(name)
                 for x in sweep({"theme": pw_t}, 60000, floor, 600):
                     if x.get("path_word") in seen:
-                        tagmap.setdefault(x["path_word"], []).append(pw_t if pw_t in DROP_THEMES else t2s(name))
+                        tagmap.setdefault(x["path_word"], []).append(tag)
             for pw in seen:
                 works[pw]["tg"] = tagmap.get(pw, works[pw].get("tg", []) if not tagmap else [])
             print(f"themes: {len(themes)} themes, {len(tagmap)} tagged works")
+            del tagmap
 
     # 4) details (aliases, status, region check, 情色级 flag), never-fetched + most popular first, refresh every 45 days
     order = sorted(seen, key=lambda p: (works[p].get("dt", 0) > now - 45, "dt" in works[p], -works[p]["p"]))
@@ -559,46 +608,59 @@ def main():
         hits += bool(rt)
     print(f"ratings: {n_rt} checked, {hits} matched; failures {json.dumps(FAILS)}")
 
-    # 6) snapshots
-    days, rows = decode_rows(snap or {})
-    if days and days[-1] == now:
-        col = len(days) - 1
-    else:
-        days.append(now)
-        for v in rows.values():
-            v.append(None)
-        col = len(days) - 1
-    for pw in seen:
-        r = rows.setdefault(pw, [None] * len(days))
-        r[col] = works[pw]["p"]
-    days, rows = thin(days, rows, now)
-    rows = {pw: v for pw, v in rows.items() if pw in works and works[pw].get("last", 0) > now - KEEP_DAYS}
+    del order
+    # 6) Keep snapshots delta-coded. Only one work's history is expanded
+    # at a time, including on same-day retries and for works absent today.
+    snap, snap_sha = load("snapshots.json.gz", snap_path)
+    snap = snap or {}
+    all_days = snap.get("days") or []
+    if not all_days or all_days[-1] != now:
+        all_days.append(now)
+    keep = kept_columns(all_days, now)
+    days = [all_days[i] for i in keep]
+    rows = snap.get("rows") or {}
+    for pw in list(rows):
+        if pw in seen:
+            continue
+        if pw in works and works[pw].get("last", 0) > now - KEEP_DAYS:
+            vals = decode_row(rows[pw], len(all_days))
+            enc = encode_row(vals[i] for i in keep)
+            if enc:
+                rows[pw] = enc
+                continue
+        del rows[pw]
 
-    # drop works gone for > 60 days from the bookkeeping
     for pw in [p for p, w in works.items() if w.get("last", 0) < now - 60]:
         works.pop(pw)
+    write_gzip(state_path, state)
 
     items = []
     for pw in seen:
-        w = works[pw]
+        w = works.pop(pw)
+        vals = decode_row(rows.get(pw, []), len(all_days))
+        vals[-1] = w["p"]
+        vals = [vals[i] for i in keep]
+        rows[pw] = encode_row(vals)
         x = {"id": pw, "t": w["t"], "au": w.get("au", []), "c": w.get("c", ""), "p": w["p"], "u": w.get("u", ""),
              "ad": w["ad"], "tg": w.get("tg", []), "rg": REGIONS.get(w.get("rg", 0), "日本")}
         for k in ("al", "st", "rs", "rt"):
             if w.get(k) not in (None, [], {}):
                 x[k] = w[k]
         x["st"] = STATUS.get(x.get("st")) if x.get("st") is not None else None
-        x["wd"] = window_deltas(days, rows.get(pw), now)
+        x["wd"] = window_deltas(days, vals, now)
         items.append(x)
+    del seen, works, state
+    write_gzip(snap_path, {"days": days, "rows": rows})
+    del snap, rows
     global_scores(items)
     hist = dt.date(1970, 1, 1) + dt.timedelta(days=days[0]) if days else now_d
     idx = {"v": 1, "day": str(now_d), "history_start": str(hist), "windows": list(WINDOWS), "items": items}
-    n1 = save("index_full_hold.json.gz", idx, idx_sha, f"manga_main index {now_d}")
-    n2 = save("snapshots.json.gz", encode_rows(days, rows), snap_sha, f"manga_main snapshots {now_d}")
-    n3 = save("state.json.gz", state, state_sha, f"manga_main state {now_d}")
-    build_app_db(idx, encode_rows(days, rows))
+    write_gzip(idx_path, idx)
     rated = sum(1 for x in items if x.get("xs"))
-    print(f"saved: {len(items)} works, {rated} with 全网评分, {len(days)} snapshot days, "
-          f"{(n1 + n2 + n3) // 1024} KB, {int(time.time() - started)} s")
+    files = [("index_full_hold.json.gz", idx_path, idx_sha, "index"),
+             ("snapshots.json.gz", snap_path, snap_sha, "snapshots"),
+             ("state.json.gz", state_path, state_sha, "state")]
+    return len(items), rated, len(days), now_d, files
 
 
 # ---------------------------------------------------------------- app SQLite
@@ -606,44 +668,43 @@ BUILDER = ("upload_windows.py", "latest_publication.py", "manga_main_reader.py",
            "minor_tags.json", "blocked_works.json")
 
 
-def build_app_db(idx, snap):
+def build_app_db(d):
     """The app no longer loads index.json.gz (OOM on the 512 MB instance, 2026-11-28): it queries a prebuilt
     SQLite. Build it with the app's own builder (handoff/manga_main/builder/) and upload manga_main.sqlite.gz."""
-    import shutil, subprocess, tempfile
-    d = tempfile.mkdtemp(prefix="mmb_")
-    try:
-        for f in BUILDER:
-            meta = gh("GET", "builder/" + f)
-            if not meta:
-                continue
-            if meta["git_url"].startswith("file://"):
-                raw = open(meta["git_url"][7:], "rb").read()
-            else:
-                req = urllib.request.Request(meta["git_url"], headers={"Authorization": "Bearer " + os.environ["DATA_TOKEN"],
-                                                                       "Accept": "application/vnd.github.raw", "User-Agent": "snap"})
-                raw = urllib.request.urlopen(req, timeout=300).read()
-            open(os.path.join(d, f), "wb").write(raw)
-        for name, data in (("index.json.gz", idx), ("snapshots.json.gz", snap)):
-            with gzip.open(os.path.join(d, name), "wt", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "httpx"], check=False, capture_output=True)
-        subprocess.run([sys.executable, "manga_main_reader.py", "build", "index.json.gz", "snapshots.json.gz",
-                        "manga_main.sqlite"], cwd=d, check=True)
-        gz_path = os.path.join(d, "manga_main.sqlite.gz")
-        with open(os.path.join(d, "manga_main.sqlite"), "rb") as src, gzip.GzipFile(gz_path, "wb", compresslevel=9, mtime=0) as dst:
-            while buf := src.read(1 << 20):
-                dst.write(buf)
-        nbytes, nparts = put_parts("manga_main.sqlite.gz", gz_path, "manga_main: prebuilt SQLite")
-        print(f"app SQLite: {nbytes // 1024} KB in {nparts} parts")
-    finally:
-        shutil.rmtree(d, ignore_errors=True)
+    import subprocess
+    for f in BUILDER:
+        meta = gh("GET", "builder/" + f)
+        if not meta:
+            continue
+        with _open_raw(meta["git_url"]) as source, (d / f).open("wb") as dest:
+            shutil.copyfileobj(source, dest)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "httpx"], check=False, capture_output=True)
+    subprocess.run([sys.executable, "manga_main_reader.py", "build", "index.json.gz", "snapshots.json.gz",
+                    "manga_main.sqlite"], cwd=d, check=True)
+    gz_path = os.path.join(d, "manga_main.sqlite.gz")
+    with open(os.path.join(d, "manga_main.sqlite"), "rb") as src, gzip.GzipFile(gz_path, "wb", compresslevel=9, mtime=0) as dst:
+        while buf := src.read(1 << 20):
+            dst.write(buf)
+    nbytes, nparts = put_parts("manga_main.sqlite.gz", gz_path, "manga_main: prebuilt SQLite")
+    print(f"app SQLite: {nbytes // 1024} KB in {nparts} parts")
+
+
+def build_only():
+    with tempfile.TemporaryDirectory(prefix="mmb_") as directory:
+        work = Path(directory)
+        download("index_full_hold.json.gz", work / "index.json.gz")
+        if not (work / "index.json.gz").exists():
+            raise RuntimeError("held full catalog missing")
+        download("snapshots.json.gz", work / "snapshots.json.gz")
+        if not (work / "snapshots.json.gz").exists():
+            write_gzip(work / "snapshots.json.gz", {})
+        build_app_db(work)
 
 
 GAP = 0.8
 if __name__ == "__main__":
     sys.stdout.reconfigure(line_buffering=True)
     if "--build-only" in sys.argv:
-        held,_=load("index_full_hold.json.gz");snap,_=load("snapshots.json.gz")
-        if not held:raise RuntimeError("held full catalog missing")
-        build_app_db(held,snap or {})
-    else:main()
+        build_only()
+    else:
+        main()

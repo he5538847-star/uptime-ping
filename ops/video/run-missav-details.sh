@@ -29,7 +29,9 @@ fi
 budget_minutes=$((remaining / 60 - 5))
 if [ "$budget_minutes" -gt 180 ]; then budget_minutes=180; fi
 export GIT_SSH_COMMAND='ssh -i /opt/crawl/deploy_key -o IdentitiesOnly=yes'
-timeout 120 git -C /opt/crawl/uptime-ping pull --ff-only
+if ! timeout 120 flock /opt/crawl/git.lock git -C /opt/crawl/uptime-ping pull -q --ff-only origin main; then
+  echo "MissAV detail git pull failed or timed out, continuing with current HEAD" >&2
+fi
 work=$(mktemp -d /opt/crawl/work/missav-details.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 git -C /opt/crawl/uptime-ping archive HEAD tools/video | tar -x -C "$work"
